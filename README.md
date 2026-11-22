@@ -1,0 +1,191 @@
+# Orpheus
+
+An audiophile music player for Linux, written in Rust with a [Slint](https://slint.dev) interface.
+Gapless, bit-perfect playback; CUE sheets; ReplayGain 2.0; a library with a proper query language;
+playlists, auto-playlists, a queue and mood/genre mixes; detachable visualisations; synced lyrics;
+artwork download; and streaming to Sonos and other UPnP/DLNA players.
+
+![Orpheus playing a 24/96 FLAC with lyrics and visualisations](docs/screenshot.png)
+
+## Installing
+
+```sh
+./install.sh
+```
+
+Run it as your normal user from the source folder; it asks for `sudo` only to install system packages.
+It detects your distribution (apt, dnf, zypper or pacman families), installs the build libraries
+(ALSA, fontconfig, X11/Wayland, OpenGL/EGL, D-Bus), the runtime extras (FFmpeg, the desktop file-dialog
+portal, and the ALSA plugin for PipeWire or PulseAudio), installs Rust with [rustup](https://rustup.rs)
+if yours is missing or older than 1.95 (Slint 1.19's minimum), builds a release binary and adds Orpheus
+to your applications menu with its icon.
+
+| Option | Effect |
+|---|---|
+| `-y` | No prompts |
+| `--system` | Install for all users into `/usr/local` |
+| `--prefix DIR` | Install somewhere else (default `~/.local`) |
+| `--skip-deps` | Don't touch system packages |
+| `--no-ffmpeg` | Skip FFmpeg (Opus, WavPack, APE and Musepack then won't play) |
+| `--set-default` | Make Orpheus the default player for common audio types |
+| `--uninstall` | Remove Orpheus, keeping your library and settings (`--purge` deletes those too) |
+
+On Fedora, full FFmpeg comes from RPM Fusion (the script falls back to Fedora's `ffmpeg-free`); on
+openSUSE it comes from Packman. On Arch, run `sudo pacman -Syu` first if packages can't be found.
+
+### Building by hand
+
+```sh
+cargo build --release
+./target/release/orpheus                # or: ./target/release/orpheus ~/Music/SomeAlbum
+```
+
+**FFmpeg** (`ffmpeg` and `ffprobe` on `PATH`) is an optional runtime dependency used only for Opus,
+WavPack, Monkey's Audio and Musepack, which the pure-Rust decoder (Symphonia) does not handle.
+Everything else is decoded in-process.
+
+Run the test suite with `cargo test` (integration tests generate real audio with FFmpeg and are
+skipped if it is missing).
+
+## What is in it
+
+| Requirement | Implementation |
+|---|---|
+| All major formats | FLAC, MP3, AAC/ALAC (MP4/M4A), Vorbis, WAV, AIFF, CAF, MKA via Symphonia; Opus, WavPack, APE, MPC via FFmpeg |
+| Gapless | Encoder delay/padding honoured (LAME, Vorbis); consecutive tracks share one output stream and ring buffer, so there is no gap at all when formats match |
+| Bit-perfect | Integer pipeline (`i32`) end to end; device opened at the source rate with S16/S32; DSP, volume and resampling bypassed in bit-perfect mode; status badge shows when the path really is bit-perfect |
+| CUE sheets | External `.cue` (UTF-8 or Latin-1, stale `FILE` names resolved), embedded `CUESHEET` tags, native FLAC cue blocks; sample-exact ranges on the CD-frame grid |
+| Playlist-led / queue-led | Everything plays through the play queue (the main panel). Playlist-led: Play or double-click replaces the queue with the album, artist or playlist. Queue-led: it is slotted in after the current track and started, keeping your queue. Dragging always inserts where you drop. Switch modes with the Playlist-led / Queue-led control in the middle of the status bar |
+| ReplayGain | Track / album / auto modes, pre-amp, clip prevention, untagged fallback. Calculation (EBU R128, -18 LUFS) per track or per album, stored in the library and optionally written to tags |
+| Visualisations | Waveform seek bar (centred in the window), spectrum, spectrogram, oscilloscope, peak meters with hold and clip LEDs, bar VU meters, and vintage needle VU meters with true VU scale and ballistics, lamp-lit in each theme's colours. Docked panel or a separate window; each view can be toggled; colours follow the theme, or choose Gold, Ice, Fire or Mono |
+| Output configuration | Choose the path (Direct to hardware, PipeWire, PulseAudio or system default) and then the actual device on it (e.g. your USB DAC), independently of the desktop's default output. Native ALSA output with S16/S24/S24_3/S32/float negotiation, resampling fallback, buffer size, TPDF dither; switching device mid-track resumes at the same position |
+| Search & filtering | Multiple library folders; query language across tags, stats, formats, dates and playlist membership (below) |
+| Library upkeep | Folders are checked for new, changed and removed music at every start-up and every 15 minutes (adjustable). Removed songs disappear from the library; in playlists they stay, struck through and marked with a red cross, with a Rebuild from library button that finds songs that were moved or renamed (matching title, artist, album, length and file name) and carries over their ratings and play counts |
+| Playlists | Static playlists (open as tabs beside the queue; drag to reorder, drop to add), live auto-playlists, instant mood mixes, "save queue as playlist". Each playlist shows a mosaic of its main albums' covers (up to four slices, biggest share first) |
+| M3U / M3U8 | Import and export (relative paths, `file://` URLs, Latin-1 fallback; CUE tracks round-trip) |
+| Ratings, plays, loved | Stars and hearts in the list and Now Playing; play counted at 50% or 4 minutes; stats survive rescans and unmounted drives |
+| Artwork | Embedded, folder images, cache; downloads from MusicBrainz / Cover Art Archive with an iTunes fallback, optionally saved as `cover.jpg` |
+| Library tree | Artist > Album > Song tree with filter chips (all, recent, most played, loved, top rated, hi-res) and a filter box using the search language. Multi-select with Ctrl/Shift and drag into the queue or onto a playlist. Library and Playlists are tabs you can reorder by dragging, or show stacked with a movable divider |
+| Desktop media controls | MPRIS 2: KDE Plasma's media controller and lock screen, GNOME's top bar, keyboard media keys and KDE Connect show the track, artwork and position, and can play, pause, skip, seek, change volume, shuffle and repeat. Works for network players too |
+| Themes and colours | Eight themes plus Match system (see below), 26 accent colours, live switching; the visualiser window follows too |
+| Quick output switching | A three-button output selector at the top right, styled like a receiver's speaker selector. Each button can be a bit-perfect DAC, headphones via PipeWire or PulseAudio, or a Sonos or UPnP player; pick them in Settings > Quick outputs |
+| Customisable layout | Presets (Library, Now Playing, Visualiser, Compact, Studio), resizable panels, per-visual toggles, detachable visualiser; all remembered, including the queue between sessions |
+| Lyrics | Sidecar `.lrc`, embedded tags, or [LRCLIB](https://lrclib.net); synced lyrics scroll and highlight the current line |
+| Mood / genre mixes | Nine moods plus any library genre; scores genre families, MOOD/BPM tags, loudness, ratings and freshness; spreads artists; play now or save |
+| Sonos / network players | Discovery by SSDP on every network interface plus a scan for Sonos on the local subnet (works when a firewall blocks discovery replies), or add a player by IP. Sonos rooms and groups are listed as such and controlled through the group coordinator, with group volume. Files are streamed as-is where the player supports them; CUE tracks, unsupported codecs and anything beyond the player's limits (16-bit on Sonos S1, 48 kHz on all Sonos) are converted to WAV on the fly. The chosen player is remembered. Orpheus follows the player when it moves on to the next track by itself, and each output keeps its own volume (a network player's own volume is read back from it, including changes made in the Sonos app). The visualisers keep working: Orpheus silently decodes the same track and keeps it in step with the position the player reports, which it polls four times a second to catch each second ticking over. Their meters read as they would on your local output at its volume. Expect them to be within a fraction of a second of what you hear; if the track can't be decoded locally the visuals panel is dimmed with a note |
+
+### Search language
+
+```
+miles blue                    free text (title, artist, album, genre, path)
+artist:"Bill Evans"           field contains        artist="Bill Evans"   exact
+year:1955..1965   year>=1990  ranges and comparisons
+rating>=4  plays>10  loved:yes
+bits:24  rate>=96000  format:flac  duration>600
+added<30  played<7            within the last N days
+playlist:"Late Night"         tracks that are in a playlist
+mood:calm  bpm:120..130  root:Archive  cue:yes
+-genre:christmas              negation
+jazz OR blues                 alternatives (AND binds tighter)
+```
+
+Sort specs for auto-playlists: `artist, year, album, disc, track`, `plays desc`, `random`, etc.
+
+### Keyboard
+
+`Space` play/pause, `Delete` removes the selected queue or playlist rows, `Alt+Left/Right` previous/next. Click, Ctrl-click and Shift-click
+to select (in the tree and the queue); drag to add or reorder; double-click to play; right-click
+for menus. Files and folders can also be dropped in from a file manager.
+
+## Choosing an output (and bit-perfect playback)
+
+**Settings > Output** (or click the output name in the status bar) has two choices:
+
+* **Output path**: *Direct to hardware* talks to the DAC through ALSA with nothing in between. It
+  opens the device at each file's own sample rate and bit depth, which is the only bit-perfect
+  path; while Orpheus uses it, other applications can't play through that device. *PipeWire* and
+  *PulseAudio* play through your sound server alongside other applications. *System default
+  output* goes wherever your desktop sends sound.
+* **Device**: the real devices on that path, for example "Arcam rPAC" or "HDA Intel PCH". On the
+  PipeWire and PulseAudio paths you can pick a specific device, so a USB DAC can be used without
+  changing your desktop's default output (your headphones stay the default for everything else).
+
+For bit-perfect playback choose *Direct to hardware*, your DAC, and tick **Bit-perfect mode**. The
+**BIT-PERFECT** badge appears in the transport bar when the path really is bit-perfect.
+
+## Sonos and other network players
+
+Players are found automatically (also at start-up when one was chosen before). If yours doesn't
+appear:
+
+1. Make sure Orpheus and the player are on the same network (not a guest Wi-Fi).
+2. Add it by IP address in **Settings > Output** (the Sonos app shows it under *Settings > System >
+   About My System*). Added addresses are remembered.
+3. The player fetches music from Orpheus on **TCP port 47100**. If your firewall is on, allow it
+   (`install.sh` offers to do this for firewalld and ufw), for example
+   `sudo firewall-cmd --permanent --add-port=47100/tcp && sudo firewall-cmd --reload` or
+   `sudo ufw allow 47100/tcp`.
+
+## Themes
+
+![Themes](docs/themes.png)
+
+Each equipment theme maps the hi-fi onto the window: the transport bar is the
+faceplate, the seek bar, visualisers and output selector are the dial window,
+and their lighting and needles take the unit's lamp colours.
+
+| Theme | Faceplate | Dial window and lighting | Accent |
+|---|---|---|---|
+| Orpheus Gold | Black | Gold | Gold |
+| Pioneer (after the SX-838) | Silver | Black glass, ice-blue lamps, red pointer | Ice blue |
+| Yamaha (after the CR-2020, light) | Satin aluminium | Warm incandescent lamps | Amber |
+| Marantz (after the 2230) | Champagne | Marantz blue dial, red needle | Marantz blue |
+| Sansui (after the 9090DB) | Silver | Black glass, blue dial, orange needle | Orange |
+| McIntosh (after the MA5300) | Black glass, red power-lamp play button | Blue watt meters, green logo lighting | McIntosh green |
+| Dark / Light | Neutral | Follows the accent | Blue (any accent) |
+| Match system | Dark or Light, from the desktop portal, GNOME or KDE setting, checked every few seconds | | |
+
+Every colour can also be set individually in Settings > Colours (each panel, text, faceplate, play button, visuals and VU meters). A changed colour shows a Revert button to put just that one back. Choosing a theme always resets them all, so you can get back to the original design. Your combination of theme, accent and colours can be saved as a named preset (built-in names are reserved and can't be overwritten), and presets can be exported to and imported from `.orpheus-theme` files to share.
+
+Choosing an accent colour recolours selections and controls. On the
+equipment themes the dial lighting stays true to the unit; on Orpheus Gold,
+Dark and Light it follows the accent.
+
+## Architecture
+
+```
+src/
+  audio/decoder.rs     Symphonia + FFmpeg fallback, integer PCM, gapless trimming, CUE ranges
+  audio/engine.rs      engine thread, native ALSA output, lock-free ring, gapless joins, seek flush
+  audio/devices.rs     output routes and real devices (ALSA cards, PipeWire and PulseAudio sinks)
+  audio/resample.rs    rubato FFT resampler (only when the device cannot do the source rate)
+  audio/analysis.rs    FFT spectrum, spectrogram, scope, peak/VU ballistics (from the DAC feed)
+  audio/replaygain.rs  EBU R128 scanning and playback gain
+  audio/waveform.rs    cached waveform overview for the seek bar
+  library/             SQLite schema, scanner, query compiler
+  playlist/            play queue (shuffle/repeat/history), M3U, mood generator
+  online/              artwork, lyrics, UPnP/Sonos discovery, control and streaming
+  themes.rs            theme definitions, accent colours, desktop light/dark detection
+  app/                 UI controller: queue and tabs, library/playlist trees, output, quick outputs, appearance
+ui/                    Slint markup: theme, widgets, main window, visualiser window
+```
+
+Settings live in `~/.config/orpheus/settings.toml`, the library in
+`~/.local/share/orpheus/library.db`, and caches (waveforms, artwork, lyrics) in `~/.cache/orpheus`.
+
+## Status and known limitations
+
+* Sonos control has been tested end to end against an emulated Sonos player (discovery by
+  address, zone groups, transport, group volume and streaming), not yet against physical Sonos
+  hardware.
+* Bit-perfect output has been verified at the decoder level (24/96 FLAC, WavPack, ALAC and AIFF
+  decode identically to the source PCM). End-to-end verification on a real DAC is still to do.
+* Not yet implemented: MPRIS media keys / desktop media controls, tag editing, EQ and DSP plugins,
+  multi-room Sonos grouping.
+
+## Online services
+
+Orpheus queries these only when the matching option is enabled in **Settings > Online**:
+[MusicBrainz](https://musicbrainz.org/doc/MusicBrainz_API) and
+[Cover Art Archive](https://coverartarchive.org/) for artwork, the iTunes Search API as a fallback,
+and [LRCLIB](https://lrclib.net/) for lyrics.

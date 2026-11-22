@@ -1,0 +1,394 @@
+import { Theme, Icons } from "theme.slint";
+
+export component Icon inherits Path {
+    in property <bool> filled: true;
+    in property <brush> tint: Theme.text;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: root.filled ? root.tint : transparent;
+    stroke: root.filled ? transparent : root.tint;
+    stroke-width: root.filled ? 0px : 1.8px;
+}
+
+// Hover tooltips: any TipArea writes here and the main window draws the bubble.
+export global Tip {
+    in-out property <string> text;
+    in-out property <length> x;
+    in-out property <length> y;
+    in-out property <length> w;
+    in-out property <length> h;
+}
+
+// A TouchArea that shows a tooltip after a short hover.
+export component TipArea inherits TouchArea {
+    in property <string> tooltip;
+    changed has-hover => {
+        if self.has-hover && root.tooltip != "" {
+            Tip.text = root.tooltip;
+            Tip.x = self.absolute-position.x;
+            Tip.y = self.absolute-position.y;
+            Tip.w = self.width;
+            Tip.h = self.height;
+        } else if Tip.text == root.tooltip {
+            Tip.text = "";
+        }
+    }
+    changed pressed => {
+        if self.pressed && Tip.text == root.tooltip {
+            Tip.text = "";
+        }
+    }
+}
+
+export component IconButton inherits Rectangle {
+    in property <string> tooltip;
+    in property <string> icon;
+    in property <bool> filled: true;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <length> icon-size: 18px;
+    in property <string> label;
+    // Colours, so the button works on panels, faceplates and dial glass.
+    in property <color> tint-normal: Theme.text-dim;
+    in property <color> tint-hover: Theme.text;
+    in property <color> tint-active: Theme.accent;
+    callback clicked;
+    width: self.label == "" ? 34px : (lbl.preferred-width + root.icon-size + 26px);
+    height: 32px;
+    border-radius: 16px;
+    background: !root.enabled ? transparent : ta.pressed ? root.tint-hover.with-alpha(0.14) : ta.has-hover ? root.tint-hover.with-alpha(0.08) : transparent;
+    animate background { duration: 120ms; }
+    HorizontalLayout {
+        padding-left: root.label == "" ? (root.width - root.icon-size) / 2 : 10px;
+        padding-right: root.label == "" ? 0px : 12px;
+        spacing: 6px;
+        alignment: start;
+        Icon {
+            y: (root.height - self.height) / 2;
+            commands: root.icon;
+            filled: root.filled;
+            width: root.icon-size;
+            height: root.icon-size;
+            tint: !root.enabled ? root.tint-normal.with-alpha(0.4) : root.active ? root.tint-active : ta.has-hover ? root.tint-hover : root.tint-normal;
+        }
+        lbl := Text {
+            text: root.label;
+            visible: root.label != "";
+            color: root.active ? root.tint-active : ta.has-hover ? root.tint-hover : root.tint-normal;
+            vertical-alignment: center;
+            font-size: 12.5px;
+        }
+    }
+    ta := TipArea {
+        tooltip: root.tooltip;
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Big round gold play/pause button.
+export component PlayButton inherits Rectangle {
+    in property <bool> playing;
+    callback clicked;
+    width: 46px;
+    height: 46px;
+    border-radius: 23px;
+    background: ta.pressed ? Theme.play.darker(0.4) : @linear-gradient(180deg, Theme.play.brighter(0.35) 0%, Theme.play 55%, Theme.play.darker(0.35) 100%);
+    drop-shadow-blur: ta.has-hover ? 16px : 8px;
+    drop-shadow-color: Theme.play.with-alpha(0.4);
+    Icon {
+        x: (parent.width - self.width) / 2 + (root.playing ? 0px : 1.5px);
+        y: (parent.height - self.height) / 2;
+        width: 20px;
+        height: 20px;
+        commands: root.playing ? Icons.pause : Icons.play;
+        tint: Theme.on-play;
+    }
+    ta := TipArea {
+        tooltip: root.playing ? "Pause" : "Play";
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Stars inherits HorizontalLayout {
+    in property <int> rating;
+    in property <length> star-size: 13px;
+    in property <bool> dim-when-zero: true;
+    callback rate(int);
+    spacing: 1px;
+    alignment: start;
+    for i in 5: Rectangle {
+        width: root.star-size + 2px;
+        height: root.star-size + 2px;
+        property <bool> lit: root.hover-rating > 0 ? i < root.hover-rating : i < root.rating;
+        Icon {
+            width: root.star-size;
+            height: root.star-size;
+            commands: Icons.star;
+            filled: parent.lit;
+            tint: parent.lit ? Theme.accent : (root.dim-when-zero && root.rating == 0 && root.hover-rating == 0 ? Theme.text.with-alpha(0.09) : Theme.text-faint);
+        }
+        TouchArea {
+            mouse-cursor: pointer;
+            changed has-hover => { root.hover-rating = self.has-hover ? i + 1 : 0; }
+            clicked => { root.rate(root.rating == i + 1 ? 0 : i + 1); }
+        }
+    }
+    property <int> hover-rating: 0;
+}
+
+export component Chip inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    in property <string> icon;
+    in property <bool> icon-filled: true;
+    callback clicked;
+    height: 28px;
+    width: t.preferred-width + (root.icon == "" ? 22px : 40px);
+    border-radius: 14px;
+    background: root.active ? Theme.accent : ta.has-hover ? Theme.raised : Theme.panel-2;
+    border-width: 1px;
+    border-color: root.active ? Theme.accent : Theme.line;
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        spacing: 6px;
+        if root.icon != "": Icon {
+            y: (root.height - 13px) / 2;
+            width: 13px;
+            height: 13px;
+            commands: root.icon;
+            filled: root.icon-filled;
+            tint: root.active ? Theme.on-accent : Theme.accent;
+        }
+        t := Text {
+            text: root.text;
+            color: root.active ? Theme.on-accent : Theme.text;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 400;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Badge inherits Rectangle {
+    in property <string> text;
+    in property <bool> highlight;
+    in property <color> ink: Theme.text-dim;
+    height: 18px;
+    width: t.preferred-width + 12px;
+    border-radius: 4px;
+    background: root.highlight ? Theme.accent.with-alpha(0.16) : root.ink.with-alpha(0.08);
+    border-width: 1px;
+    border-color: root.highlight ? Theme.accent.with-alpha(0.5) : root.ink.with-alpha(0.2);
+    t := Text {
+        text: root.text;
+        color: root.highlight ? (Theme.light ? Theme.accent-deep : Theme.accent-bright) : root.ink;
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: 0.6px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Thin gold slider (volume, settings).
+export component GoldSlider inherits Rectangle {
+    in-out property <float> value;
+    in property <color> track: Theme.line;
+    in property <bool> enabled: true;
+    callback changed(float);
+    height: 20px;
+    property <length> track-w: root.width - 12px;
+    Rectangle {
+        x: 6px;
+        y: (parent.height - 4px) / 2;
+        width: root.track-w;
+        height: 4px;
+        border-radius: 2px;
+        background: root.track;
+        Rectangle {
+            x: 0;
+            width: parent.width * root.value;
+            height: parent.height;
+            border-radius: 2px;
+            background: root.enabled ? Theme.accent : Theme.text-faint;
+        }
+    }
+    Rectangle {
+        x: 6px + root.track-w * root.value - 6px;
+        y: (parent.height - 12px) / 2;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: root.enabled ? (ta.has-hover || ta.pressed ? Theme.accent-bright : Theme.accent) : Theme.text-faint;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.value = max(0, min(1, (self.mouse-x - 6px) / root.track-w));
+                root.changed(root.value);
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.value = max(0, min(1, (self.mouse-x - 6px) / root.track-w));
+                root.changed(root.value);
+            }
+        }
+        scroll-event(ev) => {
+            root.value = max(0, min(1, root.value + (ev.delta-y > 0 ? 0.05 : -0.05)));
+            root.changed(root.value);
+            accept
+        }
+    }
+}
+
+// Drag handles used to resize panels. Only the dragged axis is fixed so the
+// handle never constrains the layout in the other direction.
+export component Splitter inherits Rectangle {
+    callback dragged(length);
+    width: 5px;
+    background: ta.has-hover || ta.pressed ? Theme.accent.with-alpha(0.25) : transparent;
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.col-resize;
+        moved => {
+            if (self.pressed) {
+                root.dragged(self.mouse-x - self.pressed-x);
+            }
+        }
+    }
+}
+
+export component HSplitter inherits Rectangle {
+    callback dragged(length);
+    height: 5px;
+    background: ta.has-hover || ta.pressed ? Theme.accent.with-alpha(0.25) : transparent;
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.row-resize;
+        moved => {
+            if (self.pressed) {
+                root.dragged(self.mouse-y - self.pressed-y);
+            }
+        }
+    }
+}
+
+export component SectionLabel inherits Text {
+    color: Theme.text-faint;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 1.2px;
+}
+
+export component Panel inherits Rectangle {
+    background: Theme.panel;
+}
+
+export component MenuItem inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <bool> danger;
+    callback clicked;
+    height: 30px;
+    border-radius: 5px;
+    background: ta.has-hover ? Theme.selected : transparent;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 14px;
+        spacing: 10px;
+        Icon {
+            y: (root.height - 15px) / 2;
+            width: 15px;
+            height: 15px;
+            commands: root.icon;
+            filled: false;
+            tint: root.danger ? Theme.danger : Theme.accent;
+        }
+        Text {
+            text: root.text;
+            color: root.danger ? Theme.danger : Theme.text;
+            font-size: 12.5px;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+// Themed replacements for std Button / CheckBox (the std accent colour is not themable).
+export component GoldButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 32px;
+    min-width: t.preferred-width + 28px;
+    border-radius: 7px;
+    background: !root.enabled ? Theme.panel-2 : root.primary ? (ta.pressed ? Theme.accent-deep : ta.has-hover ? Theme.accent-bright : Theme.accent) : (ta.pressed ? Theme.line : ta.has-hover ? Theme.raised : Theme.panel-2);
+    border-width: root.primary ? 0px : 1px;
+    border-color: Theme.line;
+    t := Text {
+        text: root.text;
+        color: !root.enabled ? Theme.text-faint : root.primary ? Theme.on-accent : Theme.text;
+        font-weight: root.primary ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component GoldCheck inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked;
+    callback toggled(bool);
+    height: 26px;
+    min-width: t.preferred-width + 30px;
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+        Rectangle {
+            y: (root.height - 18px) / 2;
+            width: 18px;
+            height: 18px;
+            border-radius: 4px;
+            background: root.checked ? Theme.accent : transparent;
+            border-width: root.checked ? 0px : 1.5px;
+            border-color: ta.has-hover ? Theme.accent : Theme.text-faint;
+            if root.checked: Icon {
+                x: 3px;
+                y: 3px;
+                width: 12px;
+                height: 12px;
+                commands: "M 4 12 L 10 18 L 20 6";
+                filled: false;
+                tint: Theme.on-accent;
+            }
+        }
+        t := Text {
+            text: root.text;
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}

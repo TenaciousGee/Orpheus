@@ -1,0 +1,568 @@
+import { Theme, Icons } from "theme.slint";
+import { SectionLabel, IconButton, Icon } from "widgets.slint";
+
+export struct Band {
+    level: float,
+    peak: float,
+}
+
+export struct Meter {
+    peak: float,   // 0..1 over -60..0 dBFS
+    hold: float,
+    vu: float,     // 0..1 over -20..+3 VU (0 VU = -18 dBFS)
+    vu-db: float,  // the same in VU, for the needle meters
+    clip: bool,
+    peak-db: string,
+}
+
+component Tile inherits Rectangle {
+    in property <string> title;
+    in property <string> note;
+    background: Theme.glass-tile;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.glass-line;
+    clip: true;
+    SectionLabel {
+        x: 10px;
+        y: 7px;
+        text: root.title;
+        color: Theme.glass-text;
+    }
+    Text {
+        x: parent.width - self.width - 10px;
+        y: 7px;
+        text: root.note;
+        color: Theme.glass-text;
+        font-size: 10px;
+    }
+    @children
+}
+
+component Spectrum inherits Tile {
+    in property <[Band]> bands;
+    title: "SPECTRUM";
+    Rectangle {
+        x: 10px;
+        y: 26px;
+        width: parent.width - 20px;
+        height: parent.height - 36px;
+        // dB grid
+        for g in 4: Rectangle {
+            y: parent.height * (g + 1) / 5;
+            height: 1px;
+            background: Theme.glass-line;
+        }
+        HorizontalLayout {
+            spacing: 2px;
+            for b in root.bands: Rectangle {
+                Rectangle {
+                    y: parent.height * (1 - b.level);
+                    height: parent.height * b.level;
+                    border-radius: 1.5px;
+                    background: @linear-gradient(0deg, Theme.glow-deep 0%, Theme.glow 60%, Theme.glow-bright 100%);
+                }
+                Rectangle {
+                    y: max(0px, parent.height * (1 - b.peak) - 2px);
+                    height: 2px;
+                    background: b.peak > 0.02 ? Theme.needle : transparent;
+                }
+            }
+        }
+    }
+}
+
+component ImageTile inherits Tile {
+    in property <image> img;
+    Image {
+        x: 1px;
+        y: 24px;
+        width: parent.width - 2px;
+        height: parent.height - 25px;
+        source: root.img;
+        image-fit: fill;
+        image-rendering: smooth;
+    }
+}
+
+component MeterRow inherits Rectangle {
+    in property <string> label;
+    in property <float> level;
+    in property <float> hold;
+    in property <bool> clipped;
+    in property <bool> vu;
+    height: 12px;
+    Text {
+        x: 0;
+        width: 14px;
+        text: root.label;
+        color: Theme.glass-text;
+        font-size: 10px;
+        vertical-alignment: center;
+    }
+    track := Rectangle {
+        x: 18px;
+        width: parent.width - 36px;
+        height: 8px;
+        y: 2px;
+        border-radius: 2px;
+        background: Theme.glass-line;
+        clip: true;
+        Rectangle {
+            x: 0;
+            width: parent.width * root.level;
+            border-radius: 2px;
+            background: root.vu ? @linear-gradient(90deg, Theme.glow-deep 0%, Theme.glow 78%, Theme.danger 100%) : @linear-gradient(90deg, Theme.glow-deep 0%, Theme.glow 80%, Theme.glow-bright 92%, Theme.danger 100%);
+        }
+        Rectangle {
+            x: parent.width * root.hold - 2px;
+            width: 2px;
+            background: root.hold > 0.01 ? Theme.needle : transparent;
+        }
+    }
+    Rectangle {
+        x: parent.width - 12px;
+        y: 2px;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: root.clipped ? Theme.danger : Theme.glass-line;
+    }
+}
+
+component Meters inherits Tile {
+    in property <Meter> left;
+    in property <Meter> right;
+    callback reset-clip();
+    title: "PEAK / VU";
+    note: root.left.peak-db + "  " + root.right.peak-db;
+    VerticalLayout {
+        x: 10px;
+        y: 26px;
+        width: parent.width - 20px;
+        height: parent.height - 32px;
+        spacing: 5px;
+        alignment: center;
+        MeterRow { label: "L"; level: root.left.peak; hold: root.left.hold; clipped: root.left.clip; }
+        MeterRow { label: "R"; level: root.right.peak; hold: root.right.hold; clipped: root.right.clip; }
+        Rectangle {
+            height: 12px;
+            for l[i] in ["-60", "-40", "-20", "-10", "-3", "0"]: Text {
+                x: 18px + (parent.width - 36px) * i / 5 - self.width / 2;
+                text: l;
+                font-size: 9px;
+                color: Theme.glass-text;
+            }
+        }
+        MeterRow { label: "L"; level: root.left.vu; hold: 0; clipped: false; vu: true; }
+        MeterRow { label: "R"; level: root.right.vu; hold: 0; clipped: false; vu: true; }
+        Rectangle {
+            height: 12px;
+            for l[i] in ["-20", "-10", "-7", "-5", "-3", "0", "+3"]: Text {
+                x: 18px + (parent.width - 36px) * i / 6 - self.width / 2;
+                text: l;
+                font-size: 9px;
+                color: i >= 5 ? Theme.danger.with-alpha(0.7) : Theme.glass-text;
+            }
+        }
+    }
+    TouchArea {
+        clicked => { root.reset-clip(); }
+    }
+}
+
+// A vintage moving-needle VU meter with a lamp-lit face, coloured by the theme.
+component NeedleMeter inherits Rectangle {
+    in property <float> db: -40;     // VU, where 0 VU = -18 dBFS
+    in property <bool> peak;         // peak lamp
+    in property <string> channel;
+    // A real VU scale: deflection follows voltage, so +3 VU is full scale and -20 sits near the stop.
+    property <float> pos: max(-0.02, min(1.05, Math.pow(10, root.db / 20) / 1.4125));
+    property <angle> swing: 46deg;
+    property <angle> needle: -root.swing + 2 * root.swing * root.pos;
+    animate needle { duration: 110ms; easing: ease-out; }
+    property <length> r: min(root.height * 0.80, (root.width / 2 - 18px) / 0.72);
+    property <length> cx: root.width / 2;
+    property <length> py: root.height * 0.30 + root.r;
+    property <angle> zero: -root.swing + 2 * root.swing / 1.4125;
+    property <bool> roomy: root.width > 230px;
+
+    pure function pt(t: angle, rr: length) -> string {
+        return ((root.cx + rr * Math.sin(t)) / 1px) + " " + ((root.py - rr * Math.cos(t)) / 1px);
+    }
+    pure function arc(a: angle, b: angle, rr: length) -> string {
+        return "M " + root.pt(a, rr) + " A " + (rr / 1px) + " " + (rr / 1px) + " 0 0 1 " + root.pt(b, rr);
+    }
+
+    border-radius: 5px;
+    background: @radial-gradient(circle, Theme.vu-face 0%, Theme.vu-face 45%, Theme.vu-edge 120%);
+    border-width: 2px;
+    border-color: Theme.vu-edge.darker(0.5);
+    clip: true;
+
+    // Scale: the black arc to 0 VU, then the red zone.
+    Path {
+        width: root.width;
+        height: root.height;
+        viewbox-width: root.width / 1px;
+        viewbox-height: root.height / 1px;
+        stroke: Theme.vu-ink;
+        stroke-width: 1.3px;
+        commands: root.arc(-root.swing, root.zero, root.r) + " " + root.arc(-root.swing, root.swing, root.r - 6px);
+    }
+    Path {
+        width: root.width;
+        height: root.height;
+        viewbox-width: root.width / 1px;
+        viewbox-height: root.height / 1px;
+        stroke: Theme.vu-red;
+        stroke-width: 4.5px;
+        commands: root.arc(root.zero, root.swing, root.r + 1.5px);
+    }
+    for t in [
+        { db: -20, label: "20", major: true },
+        { db: -10, label: "10", major: true },
+        { db: -7, label: "7", major: true },
+        { db: -5, label: "5", major: true },
+        { db: -3, label: "3", major: true },
+        { db: -2, label: "2", major: false },
+        { db: -1, label: "1", major: false },
+        { db: 0, label: "0", major: true },
+        { db: 1, label: "1", major: false },
+        { db: 2, label: "2", major: false },
+        { db: 3, label: "3", major: true },
+    ]: Rectangle {
+        property <angle> a: -root.swing + 2 * root.swing * Math.pow(10, t.db / 20) / 1.4125;
+        property <length> lr: root.r + 13px;
+        width: root.width;
+        height: root.height;
+        Path {
+            width: root.width;
+            height: root.height;
+            viewbox-width: root.width / 1px;
+            viewbox-height: root.height / 1px;
+            stroke: t.db > 0 ? Theme.vu-red : Theme.vu-ink;
+            stroke-width: t.major ? 1.6px : 1px;
+            commands: "M " + root.pt(parent.a, root.r - 6px) + " L " + root.pt(parent.a, root.r + (t.major ? 7px : 4px));
+        }
+        if t.major || root.roomy: Text {
+            x: root.cx + parent.lr * Math.sin(parent.a) - self.width / 2;
+            y: root.py - parent.lr * Math.cos(parent.a) - self.height / 2;
+            text: t.label;
+            font-size: t.major ? 10px : 8.5px;
+            font-weight: 600;
+            color: t.db > 0 ? Theme.vu-red : Theme.vu-ink;
+        }
+    }
+    Text {
+        x: 7px;
+        y: root.py - (root.r + 13px) * Math.cos(root.swing) - self.height / 2 + 2px;
+        text: "\u{2212}";
+        font-size: 12px;
+        color: Theme.vu-ink;
+    }
+    Text {
+        x: root.width - self.width - 7px;
+        y: root.py - (root.r + 13px) * Math.cos(root.swing) - self.height / 2 + 2px;
+        text: "+";
+        font-size: 12px;
+        color: Theme.vu-red;
+    }
+    Text {
+        x: (root.width - self.width) / 2;
+        y: root.height * 0.52;
+        text: "VU";
+        font-size: max(11px, root.height * 0.13);
+        font-weight: 700;
+        letter-spacing: 1px;
+        color: Theme.vu-ink;
+    }
+    // Needle, with a faint shadow cast on the face.
+    Path {
+        width: root.width;
+        height: root.height;
+        viewbox-width: root.width / 1px;
+        viewbox-height: root.height / 1px;
+        stroke: Theme.vu-ink.with-alpha(0.18);
+        stroke-width: 2px;
+        commands: "M " + root.pt(root.needle + 1.2deg, 0px) + " L " + root.pt(root.needle + 1.2deg, root.r + 4px);
+    }
+    Path {
+        width: root.width;
+        height: root.height;
+        viewbox-width: root.width / 1px;
+        viewbox-height: root.height / 1px;
+        stroke: Theme.vu-needle;
+        stroke-width: 1.6px;
+        commands: "M " + root.pt(root.needle, 0px) + " L " + root.pt(root.needle, root.r + 6px);
+    }
+    // The pivot cover along the bottom of the meter.
+    Path {
+        width: root.width;
+        height: root.height;
+        viewbox-width: root.width / 1px;
+        viewbox-height: root.height / 1px;
+        fill: Theme.vu-edge.darker(0.55);
+        property <float> w: root.width / 1px;
+        property <float> h: root.height / 1px;
+        property <float> top: self.h * 0.80;
+        commands: "M 0 " + self.h + " L 0 " + (self.top + 6) + " Q " + (self.w / 2) + " " + (self.top - 10) + " " + self.w + " " + (self.top + 6) + " L " + self.w + " " + self.h + " Z";
+    }
+    Text {
+        x: 9px;
+        y: root.height - self.height - 3px;
+        text: root.channel;
+        font-size: 9.5px;
+        font-weight: 700;
+        color: Theme.vu-face.with-alpha(0.7);
+    }
+    // Peak lamp.
+    Rectangle {
+        x: root.width - 22px;
+        y: root.height - 15px;
+        width: 7px;
+        height: 7px;
+        border-radius: 3.5px;
+        background: root.peak ? #ff3b2f : #5a1410;
+        drop-shadow-blur: root.peak ? 6px : 0px;
+        drop-shadow-color: #ff3b2f;
+    }
+    Text {
+        x: root.width - 22px - self.width - 4px;
+        y: root.height - 17px;
+        text: "PEAK";
+        font-size: 7.5px;
+        color: Theme.vu-face.with-alpha(0.55);
+    }
+    // Glass glare.
+    Rectangle {
+        background: @linear-gradient(165deg, #ffffff38 0%, #ffffff00 42%);
+        border-radius: 5px;
+    }
+}
+
+component NeedleMeters inherits Tile {
+    in property <Meter> left;
+    in property <Meter> right;
+    title: "VINTAGE VU";
+    HorizontalLayout {
+        x: 8px;
+        y: 24px;
+        width: parent.width - 16px;
+        height: parent.height - 30px;
+        spacing: 8px;
+        NeedleMeter { channel: "L"; db: root.left.vu-db; peak: root.left.peak > 0.95 || root.left.clip; }
+        NeedleMeter { channel: "R"; db: root.right.vu-db; peak: root.right.peak > 0.95 || root.right.clip; }
+    }
+}
+
+export component VisualPanel inherits Rectangle {
+    in property <[Band]> bands;
+    in property <Meter> left;
+    in property <Meter> right;
+    in property <image> spectrogram;
+    in property <image> scope;
+    in property <bool> show-spectrum: true;
+    in property <bool> show-spectrogram: true;
+    in property <bool> show-scope: true;
+    in property <bool> show-meters: true;
+    in property <bool> show-needles: false;
+    // Set while a network player plays: where the visuals come from, or why they can't.
+    in property <string> visual-source;
+    in property <bool> visuals-unavailable;
+    in property <string> rate-note;
+    in property <bool> detached;
+    callback toggle-detach();
+    callback reset-clip();
+    callback toggle(string);
+    background: Theme.glass;
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+        HorizontalLayout {
+            height: 26px;
+            spacing: 2px;
+            SectionLabel {
+                text: "VISUALS";
+                color: Theme.glass-text;
+                vertical-alignment: center;
+            }
+            Rectangle { width: 10px; }
+            for item in [
+                { key: "spectrum", label: "Spectrum", on: root.show-spectrum },
+                { key: "spectrogram", label: "Spectrogram", on: root.show-spectrogram },
+                { key: "scope", label: "Oscilloscope", on: root.show-scope },
+                { key: "meters", label: "Meters", on: root.show-meters },
+                { key: "needles", label: "Vintage VU", on: root.show-needles },
+            ]: Rectangle {
+                width: tt.preferred-width + 16px;
+                border-radius: 11px;
+                background: item.on ? Theme.glow.with-alpha(0.16) : ta.has-hover ? Theme.glow.with-alpha(0.07) : transparent;
+                tt := Text {
+                    text: item.label;
+                    font-size: 11px;
+                    color: item.on ? Theme.glow : Theme.glass-text;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                }
+                ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle(item.key); }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if root.visual-source != "" && !root.visuals-unavailable: HorizontalLayout {
+                spacing: 5px;
+                Icon {
+                    y: 7px;
+                    width: 12px;
+                    height: 12px;
+                    filled: false;
+                    commands: Icons.network;
+                    tint: Theme.glass-text;
+                }
+                Text {
+                    text: root.visual-source;
+                    font-size: 10.5px;
+                    color: Theme.glass-text;
+                    vertical-alignment: center;
+                }
+            }
+            IconButton {
+                tint-normal: Theme.glass-text;
+                tint-hover: Theme.glow-bright;
+                tooltip: root.detached ? "Dock visuals back into the main window" : "Open visuals in their own window";
+                icon: root.detached ? Icons.dock : Icons.popout;
+                filled: false;
+                icon-size: 15px;
+                height: 26px;
+                width: 30px;
+                clicked => { root.toggle-detach(); }
+            }
+        }
+        Rectangle {
+          HorizontalLayout {
+            spacing: 8px;
+            if root.show-spectrum: Spectrum {
+                bands: root.bands;
+                note: root.rate-note;
+                horizontal-stretch: 2;
+            }
+            if root.show-spectrogram: ImageTile {
+                title: "SPECTROGRAM";
+                img: root.spectrogram;
+                horizontal-stretch: 2;
+            }
+            if root.show-scope: ImageTile {
+                title: "OSCILLOSCOPE";
+                img: root.scope;
+                horizontal-stretch: 1.5;
+            }
+            if root.show-meters: Meters {
+                left: root.left;
+                right: root.right;
+                min-width: 230px;
+                horizontal-stretch: 1;
+                reset-clip => { root.reset-clip(); }
+            }
+            if root.show-needles: NeedleMeters {
+                left: root.left;
+                right: root.right;
+                min-width: 300px;
+                horizontal-stretch: 1.6;
+            }
+            if !root.show-spectrum && !root.show-spectrogram && !root.show-scope && !root.show-meters && !root.show-needles: Text {
+                text: "All visualisations are hidden. Pick one above.";
+                color: Theme.glass-text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+          // Dulled out when there is nothing to show for a network player.
+          if root.visuals-unavailable: Rectangle {
+            background: Theme.glass.with-alpha(0.82);
+            border-radius: 6px;
+            TouchArea { }
+            VerticalLayout {
+                alignment: center;
+                spacing: 6px;
+                Icon {
+                    x: (parent.width - 22px) / 2;
+                    width: 22px;
+                    height: 22px;
+                    filled: false;
+                    commands: Icons.network;
+                    tint: Theme.glass-text;
+                }
+                Text {
+                    text: root.visual-source;
+                    color: Theme.glass-text;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                }
+            }
+          }
+        }
+    }
+}
+
+export component VisualiserWindow inherits Window {
+    title: "Orpheus Visualiser";
+    icon: @image-url("../assets/orpheus-256.png");
+    preferred-width: 1100px;
+    preferred-height: 380px;
+    background: Theme.glass;
+    in property <[Band]> bands;
+    in property <Meter> left;
+    in property <Meter> right;
+    in property <image> spectrogram;
+    in property <image> scope;
+    in property <bool> show-spectrum: true;
+    in property <bool> show-spectrogram: true;
+    in property <bool> show-scope: true;
+    in property <bool> show-meters: true;
+    in property <bool> show-needles: false;
+    // Set while a network player plays: where the visuals come from, or why they can't.
+    in property <string> visual-source;
+    in property <bool> visuals-unavailable;
+    in property <string> rate-note;
+    in property <string> now-playing;
+    callback dock();
+    callback reset-clip();
+    callback toggle(string);
+    VerticalLayout {
+        Rectangle {
+            height: 30px;
+            background: @linear-gradient(180deg, Theme.face-top 0%, Theme.face-bottom 100%);
+            Text {
+                x: 12px;
+                text: root.now-playing;
+                color: Theme.face-text-dim;
+                font-size: 12px;
+                vertical-alignment: center;
+                overflow: elide;
+                width: parent.width - 24px;
+            }
+        }
+        VisualPanel {
+            bands: root.bands;
+            left: root.left;
+            right: root.right;
+            spectrogram: root.spectrogram;
+            scope: root.scope;
+            show-spectrum: root.show-spectrum;
+            show-spectrogram: root.show-spectrogram;
+            show-scope: root.show-scope;
+            show-meters: root.show-meters;
+            show-needles: root.show-needles;
+            visual-source: root.visual-source;
+            visuals-unavailable: root.visuals-unavailable;
+            rate-note: root.rate-note;
+            detached: true;
+            toggle-detach => { root.dock(); }
+            reset-clip => { root.reset-clip(); }
+            toggle(k) => { root.toggle(k); }
+        }
+    }
+}
