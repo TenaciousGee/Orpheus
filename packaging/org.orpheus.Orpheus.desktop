@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Orpheus
+GenericName=Music Player
+Comment=Audiophile music player with gapless, bit-perfect playback
+Exec=orpheus %U
+Icon=org.orpheus.Orpheus
+Terminal=false
+Categories=AudioVideo;Audio;Player;Music;
+MimeType=audio/flac;audio/x-flac;audio/mpeg;audio/mp4;audio/x-m4a;audio/ogg;audio/x-vorbis+ogg;audio/opus;audio/x-opus+ogg;audio/x-wavpack;audio/wav;audio/x-wav;audio/aiff;audio/x-aiff;audio/x-ape;application/x-cue;audio/x-mpegurl;audio/mpegurl;
+Keywords=music;player;audio;flac;hi-res;playlist;sonos;
+StartupWMClass=org.orpheus.Orpheus

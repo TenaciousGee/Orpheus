@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.orpheus.Orpheus</id>
+  <name>Orpheus</name>
+  <summary>Audiophile music player with gapless, bit-perfect playback</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <launchable type="desktop-id">org.orpheus.Orpheus.desktop</launchable>
+  <description>
+    <p>Orpheus plays FLAC, MP3, AAC, ALAC, Vorbis, Opus, WavPack, WAV and AIFF with gapless,
+    bit-perfect output, CUE sheet support and ReplayGain. It has a searchable library,
+    playlists, auto-playlists, a play queue and mood or genre mixes, plus detachable
+    spectrum, spectrogram, oscilloscope and meter visualisations, synced lyrics and
+    streaming to Sonos and UPnP players.</p>
+  </description>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Audio</category>
+    <category>Player</category>
+  </categories>
+</component>
