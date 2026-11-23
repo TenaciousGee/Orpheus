@@ -401,6 +401,7 @@ impl App {
             }
             "rg-track" => self.calc_replaygain(ids, false),
             "rg-album" => self.calc_replaygain(ids, true),
+            "tags" => self.open_tag_editor(&ids),
             "art" => {
                 if let Some(t) = self.rows.get(i).cloned() {
                     self.fetch_art(t, true);

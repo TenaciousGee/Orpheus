@@ -548,6 +548,10 @@ impl App {
                 let ids = self.tree_selection_ids(&pane);
                 self.calc_replaygain(ids, true);
             }
+            "tags" => {
+                let ids = self.tree_selection_ids(&pane);
+                self.open_tag_editor(&ids);
+            }
             "art" => {
                 if let Some(t) = self.tree_selection_ids(&pane).first().and_then(|id| self.lib.get(*id)) {
                     self.fetch_art(t, true);

@@ -392,3 +392,95 @@ export component GoldCheck inherits Rectangle {
         }
     }
 }
+
+// A vertical fader for the graphic equaliser: value in dB, -12..+12.
+export component EqFader inherits Rectangle {
+    in property <float> value;     // dB
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback changed(float);
+    property <float> range: 12;
+    property <length> track-top: 18px;
+    property <length> track-h: root.height - 40px;
+    property <float> norm: (root.range - root.value) / (2 * root.range);
+    width: 44px;
+    Text {
+        y: 0;
+        width: parent.width;
+        horizontal-alignment: center;
+        text: (root.value > 0.05 ? "+" : "") + round(root.value * 10) / 10;
+        color: abs(root.value) > 0.05 ? Theme.accent : Theme.text-faint;
+        font-size: 10px;
+    }
+    // Centre (0 dB) mark and track.
+    Rectangle {
+        x: (parent.width - 4px) / 2;
+        y: root.track-top;
+        width: 4px;
+        height: root.track-h;
+        border-radius: 2px;
+        background: Theme.line;
+    }
+    Rectangle {
+        x: (parent.width - 16px) / 2;
+        y: root.track-top + root.track-h / 2;
+        width: 16px;
+        height: 1px;
+        background: Theme.text-faint;
+    }
+    // Lit part between 0 dB and the knob.
+    Rectangle {
+        x: (parent.width - 4px) / 2;
+        y: root.track-top + root.track-h * min(root.norm, 0.5);
+        width: 4px;
+        height: root.track-h * abs(root.norm - 0.5);
+        background: root.enabled ? Theme.accent : Theme.text-faint;
+    }
+    Rectangle {
+        x: (parent.width - 22px) / 2;
+        y: root.track-top + root.track-h * root.norm - 6px;
+        width: 22px;
+        height: 12px;
+        border-radius: 3px;
+        background: @linear-gradient(180deg, Theme.face-top 0%, Theme.face-bottom 100%);
+        border-width: 1px;
+        border-color: ta.has-hover || ta.pressed ? Theme.accent : Theme.face-line;
+        Rectangle {
+            y: 5px;
+            height: 2px;
+            x: 3px;
+            width: parent.width - 6px;
+            background: root.enabled ? Theme.accent : Theme.face-text-dim;
+        }
+    }
+    Text {
+        y: parent.height - 16px;
+        width: parent.width;
+        horizontal-alignment: center;
+        text: root.label;
+        color: Theme.text-dim;
+        font-size: 10.5px;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        function set-from(y: length) {
+            let n = max(0, min(1, (y - root.track-top) / root.track-h));
+            // Snap to half-dB steps.
+            root.changed(round((root.range - n * 2 * root.range) * 2) / 2);
+        }
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down {
+                self.set-from(self.mouse-y);
+            }
+        }
+        moved => {
+            if self.pressed { self.set-from(self.mouse-y); }
+        }
+        double-clicked => { root.changed(0); }
+        scroll-event(ev) => {
+            root.changed(max(-root.range, min(root.range, root.value + (ev.delta-y > 0 ? 0.5 : -0.5))));
+            accept
+        }
+    }
+}

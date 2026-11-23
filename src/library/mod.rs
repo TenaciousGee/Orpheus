@@ -2,6 +2,7 @@
 
 pub mod query;
 pub mod scan;
+pub mod tags;
 
 use crate::model::{now_unix, Track, TrackId};
 use anyhow::Result;

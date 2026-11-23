@@ -3572,6 +3572,7 @@ dependencies = [
  "env_logger",
  "if-addrs",
  "image",
+ "libloading",
  "lofty",
  "log",
  "parking_lot",

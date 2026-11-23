@@ -66,6 +66,9 @@ skipped if it is missing).
 | Ratings, plays, loved | Stars and hearts in the list and Now Playing; play counted at 50% or 4 minutes; stats survive rescans and unmounted drives |
 | Artwork | Embedded, folder images, cache; downloads from MusicBrainz / Cover Art Archive with an iTunes fallback, optionally saved as `cover.jpg` |
 | Library tree | Artist > Album > Song tree with filter chips (all, recent, most played, loved, top rated, hi-res) and a filter box using the search language. Multi-select with Ctrl/Shift and drag into the queue or onto a playlist. Library and Playlists are tabs you can reorder by dragging, or show stacked with a movable divider |
+| Tag editing | Right-click songs, albums or artists: Edit tags. Title, artist, album, album artist, genre, mood, year, track, disc, BPM, composer and comment, for one song or many at once (fields that differ are left alone unless you type), plus setting or removing embedded cover art. Written with lofty to FLAC, MP3, M4A, Ogg, Opus, WavPack, APE and more |
+| Sound processing | Settings > Sound: 10-band graphic equaliser with presets and automatic headroom, headphone crossfeed (bs2b-style, three strengths), balance, stereo width (mono to extra wide), and LADSPA plugins (swh, CMT, TAP and others) with their controls, chained in any order. 64-bit processing; bypassed entirely in bit-perfect mode. A DSP badge shows when it's active |
+| Sonos rooms | While playing to Sonos, the rooms button in the transport bar lists every room: tick rooms to add them to the group or untick to drop them, and set each room's volume |
 | Desktop media controls | MPRIS 2: KDE Plasma's media controller and lock screen, GNOME's top bar, keyboard media keys and KDE Connect show the track, artwork and position, and can play, pause, skip, seek, change volume, shuffle and repeat. Works for network players too |
 | Themes and colours | Eight themes plus Match system (see below), 26 accent colours, live switching; the visualiser window follows too |
 | Quick output switching | A three-button output selector at the top right, styled like a receiver's speaker selector. Each button can be a bit-perfect DAC, headphones via PipeWire or PulseAudio, or a Sonos or UPnP player; pick them in Settings > Quick outputs |
@@ -175,13 +178,15 @@ Settings live in `~/.config/orpheus/settings.toml`, the library in
 
 ## Status and known limitations
 
-* Sonos control has been tested end to end against an emulated Sonos player (discovery by
-  address, zone groups, transport, group volume and streaming), not yet against physical Sonos
-  hardware.
+* Sonos control has been tested end to end against an emulated three-room Sonos household
+  (discovery by address, zone groups, joining and leaving rooms, room and group volume, transport,
+  seeking and streaming), and has been used with real Sonos Connect players.
 * Bit-perfect output has been verified at the decoder level (24/96 FLAC, WavPack, ALAC and AIFF
   decode identically to the source PCM). End-to-end verification on a real DAC is still to do.
-* Not yet implemented: MPRIS media keys / desktop media controls, tag editing, EQ and DSP plugins,
-  multi-room Sonos grouping.
+* Sound processing (EQ, crossfeed, plugins) applies to this computer's outputs only: network
+  players receive the original file. Changes are heard after the ~1 second already buffered.
+* Only LADSPA plugins are hosted (mono and stereo effects); LV2 and VST plugins are not.
+* Songs inside CUE sheets take their names from the .cue file, so the tag editor skips them.
 
 ## Online services
 

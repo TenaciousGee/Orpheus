@@ -1,7 +1,7 @@
 import { LineEdit, ComboBox, SpinBox, ListView, TabWidget, Palette, ScrollView } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
 export { Theme }
-import { Icon, IconButton, PlayButton, Stars, Chip, Badge, GoldSlider, Splitter, HSplitter, SectionLabel, MenuItem, GoldButton, GoldCheck, TipArea, Tip } from "widgets.slint";
+import { Icon, IconButton, PlayButton, Stars, Chip, Badge, GoldSlider, Splitter, HSplitter, SectionLabel, MenuItem, GoldButton, GoldCheck, TipArea, Tip, EqFader } from "widgets.slint";
 import { VisualPanel, VisualiserWindow, Band, Meter } from "visuals.slint";
 
 export { VisualiserWindow, Band, Meter }
@@ -60,6 +60,37 @@ export struct ColourSlot {
     colour: color,
     hex: string,
     custom: bool,
+}
+
+export struct DspControl {
+    name: string,
+    value: float,
+    min: float,
+    max: float,
+    toggle: bool,
+    text: string,
+}
+
+export struct DspPlugin {
+    name: string,
+    maker: string,
+    enabled: bool,
+    controls: [DspControl],
+}
+
+export struct RoomRow {
+    name: string,
+    in-group: bool,
+    main: bool,
+    volume: float,
+    has-volume: bool,
+    note: string,
+}
+
+export struct TagField {
+    label: string,
+    text: string,
+    mixed: bool,      // the songs differ: leave empty to keep each one's own
 }
 
 export struct ThemeCard {
@@ -1053,6 +1084,48 @@ export component AppWindow inherits Window {
     callback colour-reset(int);
     callback colours-reset-all();
     callback theme-action(string);
+    // ---- Sound processing ----
+    in property <bool> dsp-enabled;
+    in property <string> dsp-bypassed;  // why processing isn't heard right now
+    in property <bool> dsp-eq-enabled;
+    in property <[float]> dsp-eq;
+    in property <[string]> dsp-eq-presets;
+    in-out property <int> dsp-eq-preset;
+    in property <float> dsp-preamp;
+    in property <bool> dsp-auto-preamp;
+    in property <string> dsp-preamp-text;
+    in property <bool> dsp-crossfeed;
+    in-out property <int> dsp-crossfeed-level;
+    in property <float> dsp-balance;
+    in property <float> dsp-width;
+    in property <[DspPlugin]> dsp-plugins;
+    in property <[string]> dsp-available;
+    in-out property <int> dsp-add-index: -1;
+    callback dsp-set(string, int, float);
+    callback dsp-scan-plugins();
+    // ---- Tag editor ----
+    in-out property <bool> show-tags;
+    in property <string> tags-title;
+    in property <[TagField]> tags-fields;
+    in property <image> tags-cover;
+    in property <bool> tags-has-cover;
+    in property <string> tags-cover-note;
+    in property <string> tags-cover-state;
+    in property <string> tags-note;
+    in property <string> tags-save-label: "Save";
+    callback tags-edited(int, string);
+    callback tags-action(string);
+    // ---- Sonos rooms ----
+    in property <bool> sonos-connected;
+    in-out property <bool> show-rooms;
+    in property <[RoomRow]> rooms;
+    in property <string> rooms-note;
+    callback open-rooms();
+    callback room-toggle(int);
+    callback room-volume(int, float);
+    callback dsp-filter(string);
+    in property <bool> dsp-plugins-found;
+    in property <bool> dsp-on;
     callback quick-choice-changed(int, int);
     callback refresh-quick-choices();
     callback layout-changed();
@@ -1171,6 +1244,7 @@ export component AppWindow inherits Window {
                         if root.bit-perfect: Badge { y: 1px; text: "BIT-PERFECT"; highlight: true; }
                         if root.resampling: Badge { y: 1px; text: "RESAMPLING"; ink: Theme.face-text-dim; }
                         if root.now-format != "": Badge { y: 1px; text: root.now-format; ink: Theme.face-text-dim; }
+                        if root.dsp-on: Badge { y: 1px; text: "DSP"; ink: Theme.face-text-dim; }
                     }
                     HorizontalLayout {
                         spacing: 10px;
@@ -1253,6 +1327,16 @@ export component AppWindow inherits Window {
                     height: parent.height;
                     spacing: 2px;
                     alignment: center;
+                    if root.sonos-connected: IconButton {
+                        y: 26px;
+                        tooltip: "Sonos rooms: choose which rooms play";
+                        tint-normal: Theme.face-text-dim;
+                        tint-hover: Theme.face-text;
+                        icon: Icons.network;
+                        filled: false;
+                        active: root.show-rooms;
+                        clicked => { root.open-rooms(); }
+                    }
                     Icon {
                         y: 34px;
                         width: 16px;
@@ -1301,7 +1385,7 @@ export component AppWindow inherits Window {
                     OutputSelector {
                         outputs: root.quick-outputs;
                         chosen(i) => { root.quick-output(i); }
-                        configure => { root.open-settings(7); }
+                        configure => { root.open-settings(8); }
                     }
                 }
 
@@ -2027,6 +2111,7 @@ export component AppWindow inherits Window {
                 MenuItem { text: "Calculate ReplayGain (tracks)"; icon: Icons.wave; clicked => { root.row-action("rg-track", root.ctx-row); } }
                 MenuItem { text: "Calculate ReplayGain (as albums)"; icon: Icons.disc; clicked => { root.row-action("rg-album", root.ctx-row); } }
                 MenuItem { text: "Find artwork online"; icon: Icons.image; clicked => { root.row-action("art", root.ctx-row); } }
+                MenuItem { text: "Edit tags\u{2026}"; icon: Icons.text; clicked => { root.row-action("tags", root.ctx-row); } }
                 if root.view-editable: MenuItem { text: root.is-queue ? "Remove from queue" : "Remove from playlist"; icon: Icons.trash; danger: true; clicked => { root.row-action("remove", root.ctx-row); } }
             }
         }
@@ -2061,6 +2146,7 @@ export component AppWindow inherits Window {
                 Rectangle { height: 1px; background: Theme.line; }
                 if root.menu-kind == "lib": MenuItem { text: "Calculate album ReplayGain"; icon: Icons.wave; clicked => { root.tree-action("rg"); } }
                 if root.menu-kind == "lib": MenuItem { text: "Find artwork online"; icon: Icons.image; clicked => { root.tree-action("art"); } }
+                if root.menu-kind == "lib": MenuItem { text: "Edit tags\u{2026}"; icon: Icons.text; clicked => { root.tree-action("tags"); } }
                 if root.menu-kind == "auto": MenuItem { text: "Edit auto-playlist"; icon: Icons.bolt; clicked => { root.tree-action("edit"); } }
                 if root.menu-kind == "playlist": MenuItem { text: "Rebuild from library"; icon: Icons.repeat; clicked => { root.tree-action("rebuild"); } }
                 if root.menu-kind == "playlist" || root.menu-kind == "auto": MenuItem { text: "Rename"; icon: Icons.text; clicked => { root.tree-action("rename"); } }
@@ -2361,6 +2447,250 @@ export component AppWindow inherits Window {
                         Rectangle { horizontal-stretch: 1; }
                     }
 
+                    }
+                }
+            }
+            Tab {
+                title: "Sound";
+                ScrollView {
+                    content-width: self.visible-width;
+                    content-height: snd-inner.preferred-height;
+                    snd-inner := VerticalLayout {
+                    width: parent.visible-width;
+                    padding: 12px;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        GoldCheck {
+                            text: "Sound processing (equaliser, crossfeed, balance, plugins)";
+                            checked: root.dsp-enabled;
+                            toggled(v) => { root.dsp-set("enabled", 0, v ? 1 : 0); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    if root.dsp-bypassed != "": Rectangle {
+                        height: 30px;
+                        border-radius: 6px;
+                        background: Theme.accent.with-alpha(0.1);
+                        Text {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: parent.height;
+                            text: root.dsp-bypassed;
+                            color: Theme.text-dim;
+                            font-size: 11.5px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    // ---- Graphic equaliser ----
+                    HorizontalLayout {
+                        spacing: 8px;
+                        GoldCheck {
+                            text: "Graphic equaliser";
+                            checked: root.dsp-eq-enabled;
+                            toggled(v) => { root.dsp-set("eq_enabled", 0, v ? 1 : 0); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Text { text: "Preset"; color: Theme.text-dim; vertical-alignment: center; }
+                        ComboBox {
+                            width: 190px;
+                            model: root.dsp-eq-presets;
+                            current-index <=> root.dsp-eq-preset;
+                            selected => { root.dsp-set("eq_preset", self.current-index, 0); }
+                        }
+                        Chip { text: "Flat"; clicked => { root.dsp-set("eq_preset", 0, 0); } }
+                    }
+                    Rectangle {
+                        height: 190px;
+                        border-radius: 8px;
+                        background: Theme.panel-2;
+                        opacity: root.dsp-enabled && root.dsp-eq-enabled ? 1 : 0.55;
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 4px;
+                            alignment: space-between;
+                            // Pre-amplifier.
+                            EqFader {
+                                label: "Pre";
+                                value: root.dsp-preamp;
+                                enabled: !root.dsp-auto-preamp;
+                                changed(v) => { root.dsp-set("preamp", 0, v); }
+                            }
+                            Rectangle { width: 1px; background: Theme.line; }
+                            for g[i] in root.dsp-eq: EqFader {
+                                label: ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"][i];
+                                value: g;
+                                changed(v) => { root.dsp-set("eq", i, v); }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        GoldCheck {
+                            text: "Automatic headroom (lower the level by the biggest boost, so the EQ can't clip)";
+                            checked: root.dsp-auto-preamp;
+                            toggled(v) => { root.dsp-set("auto_preamp", 0, v ? 1 : 0); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Text { text: root.dsp-preamp-text; color: Theme.text-faint; font-size: 11px; vertical-alignment: center; }
+                    }
+                    Text {
+                        text: "Drag a fader, scroll over it, or double-click to reset it to 0 dB.";
+                        color: Theme.text-faint;
+                        font-size: 11px;
+                    }
+
+                    // ---- Headphones and stereo ----
+                    Rectangle { height: 1px; background: Theme.line; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        GoldCheck {
+                            text: "Headphone crossfeed";
+                            checked: root.dsp-crossfeed;
+                            toggled(v) => { root.dsp-set("crossfeed", 0, v ? 1 : 0); }
+                        }
+                        ComboBox {
+                            width: 240px;
+                            enabled: root.dsp-crossfeed;
+                            model: ["Default (700 Hz, 4.5 dB)", "Chu Moy (700 Hz, 6 dB)", "Jan Meier (650 Hz, 9.5 dB)"];
+                            current-index <=> root.dsp-crossfeed-level;
+                            selected => { root.dsp-set("crossfeed_level", self.current-index, 0); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    Text {
+                        text: "Crossfeed blends a little of each channel into the other, as happens with speakers, which makes hard-panned recordings less tiring on headphones.";
+                        color: Theme.text-faint;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "Balance"; color: Theme.text-dim; vertical-alignment: center; width: 70px; }
+                        Text { text: "L"; color: Theme.text-faint; vertical-alignment: center; }
+                        GoldSlider {
+                            width: 200px;
+                            value: (root.dsp-balance + 1) / 2;
+                            changed(v) => { root.dsp-set("balance", 0, round((v * 2 - 1) * 50) / 50); }
+                        }
+                        Text { text: "R"; color: Theme.text-faint; vertical-alignment: center; }
+                        Text {
+                            width: 70px;
+                            text: abs(root.dsp-balance) < 0.01 ? "Centre" : (root.dsp-balance < 0 ? "L " : "R ") + round(abs(root.dsp-balance) * 100) + "%";
+                            color: Theme.text-faint;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        Chip { text: "Centre"; clicked => { root.dsp-set("balance", 0, 0); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "Width"; color: Theme.text-dim; vertical-alignment: center; width: 70px; }
+                        Text { text: "Mono"; color: Theme.text-faint; vertical-alignment: center; font-size: 11px; }
+                        GoldSlider {
+                            width: 176px;
+                            value: root.dsp-width / 2;
+                            changed(v) => { root.dsp-set("width", 0, round(v * 2 * 20) / 20); }
+                        }
+                        Text { text: "Wide"; color: Theme.text-faint; vertical-alignment: center; font-size: 11px; }
+                        Text {
+                            width: 70px;
+                            text: abs(root.dsp-width - 1) < 0.01 ? "Normal" : root.dsp-width < 0.01 ? "Mono" : round(root.dsp-width * 100) + "%";
+                            color: Theme.text-faint;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        Chip { text: "Normal"; clicked => { root.dsp-set("width", 0, 1); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+
+                    // ---- Plugins ----
+                    Rectangle { height: 1px; background: Theme.line; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "LADSPA plugins"; color: Theme.text; font-weight: 600; vertical-alignment: center; }
+                        Rectangle { horizontal-stretch: 1; }
+                        if !root.dsp-plugins-found: Chip {
+                            text: "Find installed plugins";
+                            icon: Icons.search;
+                            icon-filled: false;
+                            clicked => { root.dsp-scan-plugins(); }
+                        }
+                        if root.dsp-plugins-found: LineEdit {
+                            width: 150px;
+                            placeholder-text: "Filter";
+                            edited(t) => { root.dsp-filter(t); }
+                        }
+                        if root.dsp-available.length > 0: ComboBox {
+                            width: 280px;
+                            model: root.dsp-available;
+                            current-index <=> root.dsp-add-index;
+                        }
+                        if root.dsp-available.length > 0: Chip {
+                            text: "Add";
+                            icon: Icons.plus;
+                            icon-filled: false;
+                            active: true;
+                            clicked => {
+                                if root.dsp-add-index >= 0 { root.dsp-set("plugin_add", root.dsp-add-index, 0); }
+                            }
+                        }
+                    }
+                    if root.dsp-plugins.length == 0: Text {
+                        text: "Plugins run after the equaliser, in the order listed. Mono and stereo effects from collections such as swh-plugins, CMT, TAP and Calf (LADSPA builds) are supported.";
+                        color: Theme.text-faint;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    for p[pi] in root.dsp-plugins: Rectangle {
+                        border-radius: 8px;
+                        background: Theme.panel-2;
+                        border-width: 1px;
+                        border-color: Theme.line;
+                        height: pl-col.preferred-height;
+                        pl-col := VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                GoldCheck {
+                                    text: p.name;
+                                    checked: p.enabled;
+                                    toggled(v) => { root.dsp-set("plugin_enabled", pi, v ? 1 : 0); }
+                                }
+                                Text { text: p.maker; color: Theme.text-faint; font-size: 11px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                                IconButton { tooltip: "Move up"; icon: Icons.chevron-up; filled: false; icon-size: 12px; enabled: pi > 0; clicked => { root.dsp-set("plugin_up", pi, 0); } }
+                                IconButton { tooltip: "Move down"; icon: Icons.chevron-down; filled: false; icon-size: 12px; enabled: pi < root.dsp-plugins.length - 1; clicked => { root.dsp-set("plugin_down", pi, 0); } }
+                                IconButton { tooltip: "Reset to defaults"; icon: Icons.repeat; filled: false; icon-size: 12px; clicked => { root.dsp-set("plugin_reset", pi, 0); } }
+                                IconButton { tooltip: "Remove"; icon: Icons.close; filled: false; icon-size: 12px; clicked => { root.dsp-set("plugin_remove", pi, 0); } }
+                            }
+                            for c[ci] in p.controls: HorizontalLayout {
+                                spacing: 8px;
+                                height: 22px;
+                                Text { text: c.name; color: Theme.text-dim; font-size: 11.5px; vertical-alignment: center; width: 230px; overflow: elide; }
+                                if c.toggle: GoldCheck {
+                                    text: c.value > 0.5 ? "On" : "Off";
+                                    checked: c.value > 0.5;
+                                    toggled(v) => { root.dsp-set("plugin_control", pi * 1000 + ci, v ? 1 : 0); }
+                                }
+                                if !c.toggle: GoldSlider {
+                                    horizontal-stretch: 1;
+                                    value: c.max > c.min ? (c.value - c.min) / (c.max - c.min) : 0;
+                                    changed(v) => { root.dsp-set("plugin_control", pi * 1000 + ci, c.min + v * (c.max - c.min)); }
+                                }
+                                Text { text: c.text; color: Theme.text-faint; font-size: 11px; vertical-alignment: center; width: 80px; horizontal-alignment: right; }
+                            }
+                        }
+                    }
+                    Text {
+                        text: "Changes are heard after about a second, once the audio already buffered has played. Processing never applies in bit-perfect mode.";
+                        color: Theme.text-faint;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
                     }
                 }
             }
@@ -2681,6 +3011,123 @@ export component AppWindow inherits Window {
         }
     }
 
+    if root.show-rooms: Overlay {
+        title: "Sonos rooms";
+        panel-width: 560px;
+        panel-height: min(140px + root.rooms.length * 54px, 600px);
+        close => { root.show-rooms = false; }
+        Text { text: root.rooms-note; color: Theme.text-dim; font-size: 12px; wrap: word-wrap; }
+        for r[i] in root.rooms: Rectangle {
+            height: 48px;
+            border-radius: 8px;
+            background: r.in-group ? Theme.accent.with-alpha(0.08) : Theme.panel-2;
+            border-width: 1px;
+            border-color: r.in-group ? Theme.accent.with-alpha(0.4) : Theme.line;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 12px;
+                spacing: 10px;
+                GoldCheck {
+                    y: 11px;
+                    width: 24px;
+                    text: "";
+                    checked: r.in-group;
+                    toggled(v) => { root.room-toggle(i); }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    width: 190px;
+                    Text { text: r.name; color: Theme.text; font-weight: r.main ? 700 : 500; overflow: elide; }
+                    Text { text: r.note; color: r.in-group ? Theme.accent : Theme.text-faint; font-size: 11px; overflow: elide; }
+                }
+                Icon { y: 16px; width: 15px; height: 15px; commands: Icons.volume; tint: Theme.text-dim; }
+                GoldSlider {
+                    y: 14px;
+                    horizontal-stretch: 1;
+                    enabled: r.has-volume;
+                    value: r.volume;
+                    changed(v) => { root.room-volume(i, v); }
+                }
+                Text {
+                    width: 34px;
+                    text: r.has-volume ? round(r.volume * 100) : "\u{2013}";
+                    color: Theme.text-faint;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    font-size: 12px;
+                }
+            }
+        }
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            alignment: end;
+            GoldButton { text: "Done"; primary: true; clicked => { root.show-rooms = false; } }
+        }
+    }
+    if root.show-tags: Overlay {
+        title: root.tags-title;
+        panel-width: 680px;
+        panel-height: 560px;
+        close => { root.show-tags = false; }
+        HorizontalLayout {
+            spacing: 16px;
+            // Cover art.
+            VerticalLayout {
+                width: 170px;
+                spacing: 8px;
+                Rectangle {
+                    height: 170px;
+                    border-radius: 8px;
+                    background: Theme.panel-2;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    clip: true;
+                    if root.tags-has-cover: Image {
+                        width: parent.width;
+                        height: parent.height;
+                        source: root.tags-cover;
+                        image-fit: cover;
+                    }
+                    if !root.tags-has-cover: Text {
+                        text: root.tags-cover-note;
+                        color: Theme.text-faint;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        width: parent.width - 20px;
+                        x: 10px;
+                    }
+                }
+                Chip { text: "Choose image\u{2026}"; icon: Icons.image; icon-filled: false; clicked => { root.tags-action("cover-set"); } }
+                Chip { text: "Remove cover"; icon: Icons.trash; icon-filled: false; clicked => { root.tags-action("cover-remove"); } }
+                Text { text: root.tags-cover-state; color: Theme.accent; font-size: 11px; wrap: word-wrap; }
+                Rectangle { vertical-stretch: 1; }
+            }
+            VerticalLayout {
+                spacing: 6px;
+                for f[i] in root.tags-fields: HorizontalLayout {
+                    spacing: 8px;
+                    height: 30px;
+                    Text { text: f.label; color: Theme.text-dim; width: 96px; vertical-alignment: center; horizontal-alignment: right; font-size: 12px; }
+                    LineEdit {
+                        text: f.text;
+                        placeholder-text: f.mixed ? "(various: leave empty to keep)" : "";
+                        edited(t) => { root.tags-edited(i, t); }
+                        accepted(t) => { root.tags-action("save"); }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+            }
+        }
+        Text { text: root.tags-note; color: Theme.text-faint; font-size: 11px; wrap: word-wrap; }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            GoldButton { text: "Cancel"; clicked => { root.show-tags = false; } }
+            GoldButton { text: root.tags-save-label; primary: true; clicked => { root.tags-action("save"); } }
+        }
+    }
     if root.show-prompt: Overlay {
         title: root.prompt-title;
         panel-width: 440px;

@@ -1,7 +1,9 @@
 pub mod analysis;
 pub mod decoder;
 pub mod devices;
+pub mod dsp;
 pub mod engine;
+pub mod ladspa;
 pub mod mirror;
 pub mod replaygain;
 pub mod resample;

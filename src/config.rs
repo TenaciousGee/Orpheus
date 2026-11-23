@@ -184,6 +184,8 @@ pub struct Settings {
     pub theme: String,
     /// Accent colour name from `themes::ACCENTS`; empty for the theme's own accent.
     pub accent: String,
+    /// Equaliser, crossfeed, balance, width and plugins.
+    pub dsp: crate::audio::dsp::DspSettings,
     /// Theme presets the user has saved or imported.
     pub custom_themes: Vec<CustomTheme>,
     /// Look for new, changed and removed files this often (minutes; 0 = only at start-up).
@@ -267,6 +269,7 @@ impl Default for Settings {
             colours: Default::default(),
             rescan_minutes: 15,
             custom_themes: Vec::new(),
+            dsp: Default::default(),
             local_volume: 0.7,
         }
     }

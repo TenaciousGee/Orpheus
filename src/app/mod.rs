@@ -15,6 +15,9 @@ mod output;
 mod plicons;
 mod quick;
 mod remote;
+mod rooms;
+mod sound;
+mod tags;
 mod tree;
 
 use crate::audio::analysis::{Analyser, Palette};
@@ -48,6 +51,9 @@ enum Bg {
     PlayerAdded(String, Result<Vec<Renderer>, String>),
     Remote(u64, Result<RemoteStatus, String>),
     PlaylistIcon(i64, String, Vec<u8>),
+    TagsSaved(Vec<Track>, Vec<String>),
+    SonosRooms(Result<Vec<crate::online::upnp::SonosRoom>, String>),
+    Toast(String),
     Progress(String, f32),
     Done(String),
     SystemDark(bool),
@@ -148,6 +154,13 @@ pub struct App {
     /// Bumped by every play, seek and pause sent to a network player, so that
     /// status replies from before it are ignored.
     remote_gen: u64,
+    plugin_list: Vec<crate::audio::ladspa::PluginInfo>,
+    plugin_cache: Vec<crate::audio::ladspa::PluginInfo>,
+    dsp_dirty: bool,
+    tag_edit: Option<tags::TagEdit>,
+    plugin_view: Vec<usize>,
+    plugin_filter: String,
+    dsp_save_at: Instant,
     mpris: Option<crate::mpris::Mpris>,
     mpris_rx: Option<Receiver<crate::mpris::Command>>,
     mpris_art: String,
@@ -181,6 +194,11 @@ pub struct App {
     searching_players: bool,
     remote_tx: Option<Sender<RemoteCmd>>,
     remote_name: Option<String>,
+    remote_renderer: Option<Renderer>,
+    rooms: Vec<crate::online::upnp::SonosRoom>,
+    room_volume_gen: u64,
+    rooms_model: std::cell::RefCell<Option<Rc<VecModel<crate::RoomRow>>>>,
+    room_volume_latest: std::sync::Arc<std::sync::atomic::AtomicU64>,
     remote_state: RemoteStatus,
     remote_started: Option<Instant>,
     genres: Vec<String>,
@@ -253,6 +271,18 @@ impl App {
             last_tick: Instant::now(),
             remote_poll: Instant::now(),
             remote_gen: 0,
+            remote_renderer: None,
+            rooms: Vec::new(),
+            room_volume_gen: 0,
+            rooms_model: std::cell::RefCell::new(None),
+            room_volume_latest: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            plugin_list: Vec::new(),
+            plugin_cache: Vec::new(),
+            dsp_dirty: false,
+            tag_edit: None,
+            plugin_view: Vec::new(),
+            plugin_filter: String::new(),
+            dsp_save_at: Instant::now(),
             mpris: None,
             mpris_rx: None,
             mpris_art: String::new(),
@@ -292,6 +322,8 @@ impl App {
             a.ui.set_layout_presets(ModelRc::from(Rc::new(VecModel::from(Layout::PRESETS.iter().map(ss).collect::<Vec<_>>()))));
             a.init_theme();
             a.init_mpris();
+            a.load_plugin_descriptions();
+            a.apply_dsp();
             a.apply_layout_to_ui();
             a.push_transport_flags();
             a.ui.set_volume(a.settings.volume);
@@ -490,6 +522,14 @@ impl App {
         on!(on_colour_reset, |a, i: i32| a.colour_reset(i));
         on!(on_colours_reset_all, |a| a.colours_reset_all());
         on!(on_theme_action, |a, act: SharedString| a.theme_action(&act));
+        on!(on_dsp_set, |a, k: SharedString, i: i32, v: f32| a.dsp_set(&k, i, v));
+        on!(on_dsp_scan_plugins, |a| a.dsp_scan_plugins());
+        on!(on_dsp_filter, |a, f: SharedString| a.dsp_filter(&f));
+        on!(on_tags_edited, |a, i: i32, t: SharedString| a.tags_edited(i, &t));
+        on!(on_tags_action, |a, act: SharedString| a.tags_action(&act));
+        on!(on_open_rooms, |a| a.open_rooms());
+        on!(on_room_toggle, |a, i: i32| a.room_toggle(i));
+        on!(on_room_volume, |a, i: i32, v: f32| a.room_volume(i, v));
         on!(on_wave_resized, |a, w: f32, h: f32| {
             // Re-draw once the size has really changed (not on every pixel of a drag).
             if (w - a.wave_size.0).abs() >= 1.0 || (h - a.wave_size.1).abs() >= 1.0 {
@@ -576,6 +616,11 @@ impl App {
 
     fn tick(&mut self) {
         self.tick_mpris();
+        if self.dsp_dirty && self.last_tick.elapsed() < Duration::from_secs(1) && self.dsp_save_at.elapsed() > Duration::from_secs(2) {
+            self.dsp_dirty = false;
+            self.dsp_save_at = Instant::now();
+            self.settings.save();
+        }
         let dt = self.last_tick.elapsed().as_secs_f32().min(0.2);
         self.last_tick = Instant::now();
         let every = self.settings.rescan_minutes;
@@ -891,6 +936,9 @@ impl App {
             Bg::Renderers(r) => self.on_renderers(r),
             Bg::PlayerAdded(addr, r) => self.on_player_added(addr, r),
             Bg::PlaylistIcon(id, sig, px) => self.on_playlist_icon(id, sig, px),
+            Bg::TagsSaved(u, e) => self.on_tags_saved(u, e),
+            Bg::SonosRooms(r) => self.on_sonos_rooms(r),
+            Bg::Toast(m) => self.toast(&m),
             Bg::Remote(gen, r) => {
                 if gen != u64::MAX {
                     self.poll_in_flight = false;

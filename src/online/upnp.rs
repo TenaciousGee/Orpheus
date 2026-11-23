@@ -354,6 +354,105 @@ fn sonos_rooms(any: &Renderer) -> Result<Vec<Renderer>> {
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Sonos rooms: grouping and per-room volume
+
+/// One Sonos room (a visible zone player) and the group it belongs to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SonosRoom {
+    pub uuid: String,
+    pub name: String,
+    pub ip: String,
+    /// UUID of the coordinator of the group this room is in (itself when alone).
+    pub coordinator: String,
+    /// Room volume 0..100, if it could be read.
+    pub volume: Option<u8>,
+}
+
+impl SonosRoom {
+    fn base(&self) -> String {
+        format!("http://{}:1400", self.ip)
+    }
+}
+
+/// The Sonos UUID behind a renderer ("uuid:RINCON_…" or "group:RINCON_…").
+pub fn sonos_uuid(r: &Renderer) -> String {
+    r.udn.trim_start_matches("group:").trim_start_matches("uuid:").split("::").next().unwrap_or("").to_string()
+}
+
+/// Every room in the household, with its group and volume.
+pub fn sonos_topology(any_ip: IpAddr) -> Result<Vec<SonosRoom>> {
+    let url = format!("http://{any_ip}:1400/ZoneGroupTopology/Control");
+    let resp = soap(&url, ZGT, "GetZoneGroupState", &[])?;
+    let state = unescape(tag(&resp, "ZoneGroupState").ok_or_else(|| anyhow!("no ZoneGroupState"))?);
+    let mut rooms: Vec<SonosRoom> = Vec::new();
+    let mut rest = state.as_str();
+    while let Some(s) = rest.find("<ZoneGroup ") {
+        let e = rest[s..].find("</ZoneGroup>").map(|e| s + e).unwrap_or(rest.len());
+        let group = &rest[s..e];
+        rest = &rest[e..];
+        let head_end = group.find('>').unwrap_or(group.len());
+        let coordinator = attr(&group[..head_end], "Coordinator").unwrap_or_default();
+        let mut m = group;
+        while let Some(ms) = m.find("<ZoneGroupMember ") {
+            let me = m[ms..].find('>').map(|x| ms + x).unwrap_or(m.len());
+            let el = &m[ms..me];
+            m = &m[me..];
+            if attr(el, "Invisible").as_deref() == Some("1") {
+                continue;
+            }
+            let (Some(uuid), Some(name), Some(loc)) = (attr(el, "UUID"), attr(el, "ZoneName"), attr(el, "Location")) else { continue };
+            let ip = url::Url::parse(&loc).ok().and_then(|u| u.host_str().map(|h| h.to_string())).unwrap_or_default();
+            if rooms.iter().any(|r| r.uuid == uuid) {
+                continue;
+            }
+            rooms.push(SonosRoom { uuid, name, ip, coordinator: coordinator.clone(), volume: None });
+        }
+    }
+    // Volumes, read in parallel (a slow room shouldn't hold up the rest).
+    let handles: Vec<_> = rooms
+        .iter()
+        .map(|r| {
+            let url = format!("{}/MediaRenderer/RenderingControl/Control", r.base());
+            std::thread::spawn(move || {
+                soap(&url, RC, "GetVolume", &[("InstanceID", "0".into()), ("Channel", "Master".into())])
+                    .ok()
+                    .and_then(|x| tag(&x, "CurrentVolume").and_then(|v| v.trim().parse::<u8>().ok()))
+            })
+        })
+        .collect();
+    for (r, h) in rooms.iter_mut().zip(handles) {
+        r.volume = h.join().ok().flatten();
+    }
+    rooms.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(rooms)
+}
+
+/// Add a room to the group led by `coordinator` (it plays what that group plays).
+pub fn sonos_join(room: &SonosRoom, coordinator: &str) -> Result<()> {
+    let url = format!("{}/MediaRenderer/AVTransport/Control", room.base());
+    soap(
+        &url,
+        AVT,
+        "SetAVTransportURI",
+        &[("InstanceID", "0".into()), ("CurrentURI", format!("x-rincon:{coordinator}")), ("CurrentURIMetaData", String::new())],
+    )?;
+    Ok(())
+}
+
+/// Take a room out of its group, so it stands alone (and stops playing the group's music).
+pub fn sonos_leave(room: &SonosRoom) -> Result<()> {
+    let url = format!("{}/MediaRenderer/AVTransport/Control", room.base());
+    soap(&url, AVT, "BecomeCoordinatorOfStandaloneGroup", &[("InstanceID", "0".into())])?;
+    Ok(())
+}
+
+pub fn sonos_set_room_volume(room: &SonosRoom, v: u8) -> Result<()> {
+    let url = format!("{}/MediaRenderer/RenderingControl/Control", room.base());
+    soap(&url, RC, "SetVolume", &[("InstanceID", "0".into()), ("Channel", "Master".into()), ("DesiredVolume", v.min(100).to_string())])?;
+    Ok(())
+}
+
 fn soap(url: &str, service: &str, action: &str, args: &[(&str, String)]) -> Result<String> {
     let mut body = String::new();
     for (k, v) in args {

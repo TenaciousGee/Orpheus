@@ -37,6 +37,7 @@ ureq = { version = "2", features = ["json"] }
 url = "2"
 walkdir = "2"
 zbus = "5"
+libloading = "0.8"
 
 [build-dependencies]
 slint-build = "1.19"

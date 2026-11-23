@@ -207,6 +207,8 @@ case "$PM" in
             libwayland-client0 libwayland-cursor0 libwayland-egl1 desktop-file-utils)
         OPTIONAL_PKGS=(xdg-desktop-portal "xdg-desktop-portal-gtk|xdg-desktop-portal-kde")
         [[ $WITH_FFMPEG -eq 1 ]] && OPTIONAL_PKGS+=(ffmpeg)
+        # A starter set of LADSPA effects for Settings > Sound.
+        OPTIONAL_PKGS+=(swh-plugins)
         [[ $SOUND_SERVER == pipewire ]] && OPTIONAL_PKGS+=(pipewire-alsa "pipewire-bin|pipewire")
         [[ $SOUND_SERVER == pulseaudio ]] && OPTIONAL_PKGS+=(libasound2-plugins)
         [[ $SOUND_SERVER != none ]] && OPTIONAL_PKGS+=(pulseaudio-utils)
@@ -220,6 +222,7 @@ case "$PM" in
         OPTIONAL_PKGS=(xdg-desktop-portal "xdg-desktop-portal-gtk|xdg-desktop-portal-kde")
         # Fedora ships ffmpeg-free; full ffmpeg comes from RPM Fusion if enabled.
         [[ $WITH_FFMPEG -eq 1 ]] && OPTIONAL_PKGS+=("ffmpeg|ffmpeg-free")
+        OPTIONAL_PKGS+=(ladspa-swh-plugins)
         [[ $SOUND_SERVER == pipewire ]] && OPTIONAL_PKGS+=(pipewire-alsa pipewire-utils)
         [[ $SOUND_SERVER == pulseaudio ]] && OPTIONAL_PKGS+=(alsa-plugins-pulseaudio)
         [[ $SOUND_SERVER != none ]] && OPTIONAL_PKGS+=(pulseaudio-utils)
@@ -233,6 +236,7 @@ case "$PM" in
         OPTIONAL_PKGS=(xdg-desktop-portal "xdg-desktop-portal-gtk|xdg-desktop-portal-kde")
         # openSUSE's own ffmpeg lacks some codecs; Packman's full build replaces it if configured.
         [[ $WITH_FFMPEG -eq 1 ]] && OPTIONAL_PKGS+=("ffmpeg-7|ffmpeg-6|ffmpeg-5|ffmpeg-4")
+        OPTIONAL_PKGS+=(ladspa-swh-plugins)
         [[ $SOUND_SERVER == pipewire ]] && OPTIONAL_PKGS+=(pipewire-alsa pipewire-tools)
         [[ $SOUND_SERVER == pulseaudio ]] && OPTIONAL_PKGS+=(alsa-plugins-pulse)
         [[ $SOUND_SERVER != none ]] && OPTIONAL_PKGS+=(pulseaudio-utils)
@@ -244,6 +248,7 @@ case "$PM" in
         RUNTIME_PKGS=(libxkbcommon-x11 desktop-file-utils)
         OPTIONAL_PKGS=(xdg-desktop-portal "xdg-desktop-portal-gtk|xdg-desktop-portal-kde")
         [[ $WITH_FFMPEG -eq 1 ]] && OPTIONAL_PKGS+=(ffmpeg)
+        OPTIONAL_PKGS+=(swh-plugins)
         [[ $SOUND_SERVER == pipewire ]] && OPTIONAL_PKGS+=(pipewire-alsa)
         [[ $SOUND_SERVER == pulseaudio ]] && OPTIONAL_PKGS+=(pulseaudio-alsa)
         [[ $SOUND_SERVER != none ]] && OPTIONAL_PKGS+=(libpulse)
@@ -331,7 +336,7 @@ elif [[ -z "$PM" ]]; then
     info "  a C compiler and make, pkg-config, curl, git"
     info "  development files for: ALSA, fontconfig, freetype, libxkbcommon, Wayland,"
     info "  X11 (libX11, libXcursor, libXi, libXrandr), OpenGL/EGL (Mesa), D-Bus"
-    info "  optional: ffmpeg, xdg-desktop-portal (+ a backend), your sound server's ALSA plugin"
+    info "  optional: ffmpeg, xdg-desktop-portal (+ a backend), your sound server's ALSA plugin, LADSPA plugins"
     confirm "Continue anyway?" || exit 1
 else
     info "Refreshing package lists..."

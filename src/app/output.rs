@@ -106,6 +106,7 @@ impl App {
         };
         self.ui.set_output_target(ss(t));
         self.push_quick_outputs();
+        self.push_dsp_ui();
     }
 
     pub(super) fn push_players(&mut self) {
@@ -342,6 +343,8 @@ impl App {
             .ok();
         self.remote_tx = Some(tx);
         self.remote_name = Some(r.label());
+        self.remote_renderer = Some(r.clone());
+        self.ui.set_sonos_connected(r.is_sonos);
         self.remote_bump();
         self.restore_output_volume();
         self.toast(&format!("Now playing through {}", r.name));
@@ -358,6 +361,9 @@ impl App {
             let _ = tx.send(RemoteCmd::Stop);
         }
         self.remote_name = None;
+        self.remote_renderer = None;
+        self.ui.set_sonos_connected(false);
+        self.ui.set_show_rooms(false);
         self.remote_state = RemoteStatus::default();
         self.restore_output_volume();
     }

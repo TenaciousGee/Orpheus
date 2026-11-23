@@ -112,6 +112,8 @@ pub struct Shared {
     pub info: Mutex<OutputInfo>,
     /// Stereo f32 samples that were just sent to the DAC, for visualisation.
     pub vis: Mutex<Option<rtrb::Consumer<f32>>>,
+    /// Equaliser, crossfeed and plugin settings, read by the audio thread.
+    pub dsp: Arc<super::dsp::DspShared>,
 }
 
 impl Shared {
@@ -140,6 +142,7 @@ impl Engine {
             rate: AtomicU32::new(44_100),
             info: Mutex::new(OutputInfo::default()),
             vis: Mutex::new(None),
+            dsp: Arc::new(super::dsp::DspShared::default()),
         });
         let sh = shared.clone();
         std::thread::Builder::new()
@@ -178,6 +181,7 @@ struct Output {
     out_bits: u32,
     resampler: Option<Resampler>,
     info: OutputInfo,
+    dsp: super::dsp::Dsp,
 }
 
 impl Drop for Output {
@@ -408,7 +412,8 @@ fn open_output(settings: &OutputSettings, spec: StreamSpec, vis: rtrb::Producer<
     };
     log::info!("output opened: {pcm_name} {:?}", info);
     shared.rate.store(rate, Ordering::Relaxed);
-    Ok(Output { thread: Some(thread), prod, cb, spec_in: spec, channels, rate, out_bits: fmt.bits(), resampler, info })
+    let dsp = super::dsp::Dsp::new(shared.dsp.clone(), rate, channels as usize);
+    Ok(Output { thread: Some(thread), prod, cb, spec_in: spec, channels, rate, out_bits: fmt.bits(), resampler, info, dsp })
 }
 
 struct CbCtx {
@@ -897,8 +902,13 @@ fn process_block(
     if let Some(r) = out.resampler.as_mut() {
         v = r.process(&v);
     }
+    // Equaliser, crossfeed, plugins: never in bit-perfect mode.
+    let dsp = !bit_perfect && out.dsp.is_active();
+    if dsp {
+        out.dsp.process(&mut v);
+    }
     let apply_gain = !bit_perfect && (gain - 1.0).abs() > 1e-6;
-    if apply_gain || (out.resampler.is_some() && out.out_bits == 16) {
+    if apply_gain || ((out.resampler.is_some() || dsp) && out.out_bits == 16) {
         let g = if apply_gain { gain as f64 } else { 1.0 };
         let lsb = if out.out_bits == 16 { 65_536.0 } else { 1.0 };
         for s in v.iter_mut() {
