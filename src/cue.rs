@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! CUE sheet parsing: standalone `.cue` files and embedded `CUESHEET` tags.
 //!
 //! Times in a CUE sheet are `mm:ss:ff` where `ff` is CD frames (1/75 s).

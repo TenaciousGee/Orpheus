@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Network renderers: Sonos and any UPnP/DLNA MediaRenderer.
 //!
 //! Discovery uses three independent methods, because each fails on some

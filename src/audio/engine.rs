@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Playback engine.
 //!
 //! One engine thread owns the decoders; an ALSA writer thread owns the device. Decoded PCM

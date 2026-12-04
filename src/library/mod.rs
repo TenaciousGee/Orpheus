@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Music library database (SQLite).
 
 pub mod query;
@@ -236,20 +239,8 @@ impl Library {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
-    pub fn all_tracks(&self) -> Result<Vec<Track>> {
-        self.search("", "", None)
-    }
-
     pub fn count(&self) -> u64 {
         self.conn.query_row("SELECT COUNT(*) FROM tracks WHERE present=1", [], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64
-    }
-
-    pub fn genres(&self) -> Result<Vec<(String, u32)>> {
-        let mut st = self.conn.prepare(
-            "SELECT genre, COUNT(*) FROM tracks WHERE present=1 AND genre <> '' GROUP BY genre COLLATE NOCASE ORDER BY COUNT(*) DESC",
-        )?;
-        let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.filter_map(|r| r.ok()).collect();
-        Ok(v)
     }
 
     // ---- Stats -----------------------------------------------------------

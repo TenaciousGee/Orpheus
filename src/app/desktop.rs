@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Desktop media controls (MPRIS): what is playing, and commands from the
 //! desktop's media widget, media keys, lock screen or phone (KDE Connect).
 

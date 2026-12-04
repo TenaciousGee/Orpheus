@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! The play queue: an ordered list of tracks with a "now playing" position.
 //!
 //! Tracks before the position are history (shown dimmed), tracks after it

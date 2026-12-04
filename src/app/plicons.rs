@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Playlist icons: a mosaic of the covers of the albums a playlist draws on most.
 //!
 //! One album fills the icon; two to four albums share it as vertical slices,

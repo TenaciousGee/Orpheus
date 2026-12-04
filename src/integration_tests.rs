@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! End-to-end checks against real files generated with FFmpeg.
 //! Skipped automatically when `ffmpeg` is not installed.
 

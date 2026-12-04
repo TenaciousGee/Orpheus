@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Album artwork: embedded pictures, folder images, cached downloads, and
 //! online lookup (MusicBrainz + Cover Art Archive, then iTunes Search).
 

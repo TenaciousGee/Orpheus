@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Library scanner: walks library roots, reads tags with lofty, expands CUE
 //! sheets (external, embedded `CUESHEET` tags and native FLAC cue blocks).
 

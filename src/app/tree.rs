@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Left pane: the library tree (Artist > Album > Song), the playlists tree,
 //! selection, context actions and drag-and-drop targets.
 
@@ -40,7 +43,6 @@ pub enum LibNode {
 pub enum PlNode {
     Header,
     Playlist(i64, bool),
-    Mood(String),
     Song(TrackId),
 }
 
@@ -249,22 +251,6 @@ impl App {
         for p in pls.iter().filter(|p| p.kind != PlaylistKind::Static) {
             push_pl(&mut nodes, &mut rows, p.id, &p.name, true, String::new(), &self.lib, &self.pl_expanded);
         }
-        nodes.push(PlNode::Header);
-        rows.push(header("INSTANT MOOD MIXES"));
-        for m in mood::MOODS {
-            nodes.push(PlNode::Mood(m.name.into()));
-            rows.push(TreeRow {
-                label: ss(m.name),
-                detail: ss(""),
-                depth: 0,
-                expandable: false,
-                expanded: false,
-                kind: ss("mood"),
-                selected: false,
-                droppable: false,
-                ..Default::default()
-            });
-        }
         // Mosaic icons for playlists, built in the background when missing.
         let mut wanted = Vec::new();
         for (i, n) in nodes.iter().enumerate() {
@@ -305,11 +291,6 @@ impl App {
     fn pl_node_tracks(&self, n: &PlNode) -> Vec<TrackId> {
         match n {
             PlNode::Playlist(id, _) => self.lib.playlist_tracks(*id).unwrap_or_default().iter().map(|t| t.id).collect(),
-            PlNode::Mood(m) => {
-                let all = self.lib.all_tracks().unwrap_or_default();
-                let req = mood::Request { mood: Some(m.clone()), ..Default::default() };
-                mood::generate(&all, &req, &mut rand::thread_rng())
-            }
             PlNode::Song(id) => vec![*id],
             PlNode::Header => Vec::new(),
         }
@@ -434,7 +415,7 @@ impl App {
                 .rev()
                 .find_map(|n| match n {
                     PlNode::Playlist(p, _) => Some(Some(*p)),
-                    PlNode::Header | PlNode::Mood(_) => Some(None),
+                    PlNode::Header => Some(None),
                     _ => None,
                 })
                 .flatten()
@@ -498,7 +479,6 @@ impl App {
             match self.pl_nodes.get(i) {
                 Some(PlNode::Playlist(_, false)) => "playlist",
                 Some(PlNode::Playlist(_, true)) => "auto",
-                Some(PlNode::Mood(_)) => "mood",
                 _ => "lib",
             }
         };

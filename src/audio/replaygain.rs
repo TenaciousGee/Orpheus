@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! ReplayGain 2.0: EBU R128 integrated loudness with a -18 LUFS reference.
 
 use crate::config::ReplayGainSettings;

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! A small LADSPA host. LADSPA is the long-standing Linux audio plugin format
 //! (swh-plugins, CMT, TAP, Calf's LADSPA builds and many more). Plugins with
 //! one audio input and output run once per channel; plugins with two of each

@@ -2,7 +2,7 @@
 
 An audiophile music player for Linux, written in Rust with a [Slint](https://slint.dev) interface.
 Gapless, bit-perfect playback; CUE sheets; ReplayGain 2.0; a library with a proper query language;
-playlists, auto-playlists, a queue and mood/genre mixes; detachable visualisations; synced lyrics;
+playlists, auto-playlists and a queue; detachable visualisations; synced lyrics;
 artwork download; and streaming to Sonos and other UPnP/DLNA players.
 
 ![Orpheus playing a 24/96 FLAC with lyrics and visualisations](docs/screenshot.png)
@@ -57,11 +57,11 @@ skipped if it is missing).
 | CUE sheets | External `.cue` (UTF-8 or Latin-1, stale `FILE` names resolved), embedded `CUESHEET` tags, native FLAC cue blocks; sample-exact ranges on the CD-frame grid |
 | Playlist-led / queue-led | Everything plays through the play queue (the main panel). Playlist-led: Play or double-click replaces the queue with the album, artist or playlist. Queue-led: it is slotted in after the current track and started, keeping your queue. Dragging always inserts where you drop. Switch modes with the Playlist-led / Queue-led control in the middle of the status bar |
 | ReplayGain | Track / album / auto modes, pre-amp, clip prevention, untagged fallback. Calculation (EBU R128, -18 LUFS) per track or per album, stored in the library and optionally written to tags |
-| Visualisations | Waveform seek bar (centred in the window), spectrum, spectrogram, oscilloscope, peak meters with hold and clip LEDs, bar VU meters, and vintage needle VU meters with true VU scale and ballistics, lamp-lit in each theme's colours. Docked panel or a separate window; each view can be toggled; colours follow the theme, or choose Gold, Ice, Fire or Mono |
+| Visualisations | Waveform seek bar (centred in the window), spectrum, a radial spectrum (spokes radiate from a pulsing centre, thickening outwards for perspective, with peak markers that drift back towards the centre, and automatic gain so it fills the circle on quiet and loud recordings alike), spectrogram, oscilloscope, peak meters with hold and clip LEDs, bar VU meters, and vintage needle VU meters with true VU scale and ballistics, lamp-lit in each theme's colours. Docked panel or a separate window; each view can be toggled; colours follow the theme, or choose Gold, Ice, Fire or Mono |
 | Output configuration | Choose the path (Direct to hardware, PipeWire, PulseAudio or system default) and then the actual device on it (e.g. your USB DAC), independently of the desktop's default output. Native ALSA output with S16/S24/S24_3/S32/float negotiation, resampling fallback, buffer size, TPDF dither; switching device mid-track resumes at the same position |
 | Search & filtering | Multiple library folders; query language across tags, stats, formats, dates and playlist membership (below) |
 | Library upkeep | Folders are checked for new, changed and removed music at every start-up and every 15 minutes (adjustable). Removed songs disappear from the library; in playlists they stay, struck through and marked with a red cross, with a Rebuild from library button that finds songs that were moved or renamed (matching title, artist, album, length and file name) and carries over their ratings and play counts |
-| Playlists | Static playlists (open as tabs beside the queue; drag to reorder, drop to add), live auto-playlists, instant mood mixes, "save queue as playlist". Each playlist shows a mosaic of its main albums' covers (up to four slices, biggest share first) |
+| Playlists | Static playlists (open as tabs beside the queue; drag to reorder, drop to add), live auto-playlists, "save queue as playlist". Each playlist shows a mosaic of its main albums' covers (up to four slices, biggest share first) |
 | M3U / M3U8 | Import and export (relative paths, `file://` URLs, Latin-1 fallback; CUE tracks round-trip) |
 | Ratings, plays, loved | Stars and hearts in the list and Now Playing; play counted at 50% or 4 minutes; stats survive rescans and unmounted drives |
 | Artwork | Embedded, folder images, cache; downloads from MusicBrainz / Cover Art Archive with an iTunes fallback, optionally saved as `cover.jpg` |
@@ -72,9 +72,8 @@ skipped if it is missing).
 | Desktop media controls | MPRIS 2: KDE Plasma's media controller and lock screen, GNOME's top bar, keyboard media keys and KDE Connect show the track, artwork and position, and can play, pause, skip, seek, change volume, shuffle and repeat. Works for network players too |
 | Themes and colours | Eight themes plus Match system (see below), 26 accent colours, live switching; the visualiser window follows too |
 | Quick output switching | A three-button output selector at the top right, styled like a receiver's speaker selector. Each button can be a bit-perfect DAC, headphones via PipeWire or PulseAudio, or a Sonos or UPnP player; pick them in Settings > Quick outputs |
-| Customisable layout | Presets (Library, Now Playing, Visualiser, Compact, Studio), resizable panels, per-visual toggles, detachable visualiser; all remembered, including the queue between sessions |
-| Lyrics | Sidecar `.lrc`, embedded tags, or [LRCLIB](https://lrclib.net); synced lyrics scroll and highlight the current line |
-| Mood / genre mixes | Nine moods plus any library genre; scores genre families, MOOD/BPM tags, loudness, ratings and freshness; spreads artists; play now or save |
+| Customisable layout | Presets (Orpheus Default, which shows the meters and vintage VU, Now Playing, Visualiser, Compact, Studio), resizable panels, per-visual toggles, detachable visualiser. Save your own layouts from the Layout menu (Save current layout…) and delete them there too; built-in names are reserved. All remembered, including the queue between sessions |
+| Lyrics | Sidecar `.lrc`, embedded tags, or [LRCLIB](https://lrclib.net); synced lyrics scroll and highlight the current line; click any synced line to jump to that point in the song. Show or hide the lyrics with the arrow (or the heading) in the lyrics header. The online search button appears only when no lyrics were found |
 | Sonos / network players | Discovery by SSDP on every network interface plus a scan for Sonos on the local subnet (works when a firewall blocks discovery replies), or add a player by IP. Sonos rooms and groups are listed as such and controlled through the group coordinator, with group volume. Files are streamed as-is where the player supports them; CUE tracks, unsupported codecs and anything beyond the player's limits (16-bit on Sonos S1, 48 kHz on all Sonos) are converted to WAV on the fly. The chosen player is remembered. Orpheus follows the player when it moves on to the next track by itself, and each output keeps its own volume (a network player's own volume is read back from it, including changes made in the Sonos app). The visualisers keep working: Orpheus silently decodes the same track and keeps it in step with the position the player reports, which it polls four times a second to catch each second ticking over. Their meters read as they would on your local output at its volume. Expect them to be within a fraction of a second of what you hear; if the track can't be decoded locally the visuals panel is dimmed with a note |
 
 ### Search language
@@ -162,11 +161,11 @@ src/
   audio/engine.rs      engine thread, native ALSA output, lock-free ring, gapless joins, seek flush
   audio/devices.rs     output routes and real devices (ALSA cards, PipeWire and PulseAudio sinks)
   audio/resample.rs    rubato FFT resampler (only when the device cannot do the source rate)
-  audio/analysis.rs    FFT spectrum, spectrogram, scope, peak/VU ballistics (from the DAC feed)
+  audio/analysis.rs    FFT spectrum, radial spectrum, spectrogram, scope, peak/VU ballistics (from the DAC feed)
   audio/replaygain.rs  EBU R128 scanning and playback gain
   audio/waveform.rs    cached waveform overview for the seek bar
   library/             SQLite schema, scanner, query compiler
-  playlist/            play queue (shuffle/repeat/history), M3U, mood generator
+  playlist/            play queue (shuffle/repeat/history), M3U
   online/              artwork, lyrics, UPnP/Sonos discovery, control and streaming
   themes.rs            theme definitions, accent colours, desktop light/dark detection
   app/                 UI controller: queue and tabs, library/playlist trees, output, quick outputs, appearance
@@ -194,3 +193,20 @@ Orpheus queries these only when the matching option is enabled in **Settings > O
 [MusicBrainz](https://musicbrainz.org/doc/MusicBrainz_API) and
 [Cover Art Archive](https://coverartarchive.org/) for artwork, the iTunes Search API as a fallback,
 and [LRCLIB](https://lrclib.net/) for lyrics.
+
+## Licence
+
+Orpheus is free software, licensed under the
+[GNU General Public License, version 3 or later](https://www.gnu.org/licenses/gpl-3.0.html)
+(`GPL-3.0-or-later`); the full text is in [LICENSE](LICENSE). You may use, study, share and
+modify it; if you distribute it, or a modified version, you must do so under the same licence
+and make the source available. It comes with no warranty.
+
+Orpheus is built with [Slint](https://slint.dev), used under Slint's GPLv3 option, and with
+other open-source libraries under permissive or GPL-compatible licences (MIT, Apache-2.0, BSD,
+ISC, Zlib, MPL-2.0 and others), listed in [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).
+The installer puts both files in `/usr/local/share/licenses/orpheus/` (or under your chosen
+prefix), and Settings > About shows the licence notice.
+
+Each source file carries an `SPDX-License-Identifier: GPL-3.0-or-later` header.
+

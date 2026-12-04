@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Sonos rooms: choose which rooms play together, and set each room's volume.
 
 use super::*;

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Themes, accent colours and following the desktop's light or dark setting.
 
 use super::*;

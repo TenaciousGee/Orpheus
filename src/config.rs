@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Persistent settings (`~/.config/orpheus/settings.toml`).
 
 use crate::model::{PlaybackMode, RepeatMode, ReplayGainMode};
@@ -74,6 +77,8 @@ pub struct Layout {
     pub show_meters: bool,
     /// Vintage needle VU meters.
     pub show_needles: bool,
+    /// Radial (circular) spectrum.
+    pub show_radial: bool,
     /// Left-pane tab order, active tab and split view.
     pub left_tabs: Vec<String>,
     pub left_tab: usize,
@@ -83,12 +88,19 @@ pub struct Layout {
 
 impl Default for Layout {
     fn default() -> Self {
-        Layout::preset("Library")
+        Layout::preset(Layout::DEFAULT_PRESET)
     }
 }
 
 impl Layout {
-    pub const PRESETS: &'static [&'static str] = &["Library", "Now Playing", "Visualiser", "Compact", "Studio"];
+    pub const DEFAULT_PRESET: &'static str = "Orpheus Default";
+    pub const PRESETS: &'static [&'static str] = &[Self::DEFAULT_PRESET, "Now Playing", "Visualiser", "Compact", "Studio"];
+
+    /// Whether `name` belongs to a built-in preset (and so can't be used for a saved layout).
+    pub fn is_builtin(name: &str) -> bool {
+        let n = name.trim();
+        Self::PRESETS.iter().any(|p| p.eq_ignore_ascii_case(n)) || n.eq_ignore_ascii_case("Library")
+    }
 
     pub fn preset(name: &str) -> Layout {
         let base = Layout {
@@ -107,12 +119,17 @@ impl Layout {
             show_scope: false,
             show_meters: true,
             show_needles: false,
+            show_radial: false,
             left_tabs: vec!["Library".into(), "Playlists".into()],
             left_tab: 0,
             left_split: false,
             left_split_ratio: 0.6,
         };
         match name {
+            // The default: level meters with the vintage needle VU meters beside them.
+            Self::DEFAULT_PRESET | "Library" => {
+                Layout { preset: Self::DEFAULT_PRESET.to_string(), show_spectrum: false, show_needles: true, visuals_height: 210.0, ..base }
+            }
             "Now Playing" => Layout { show_sidebar: false, right_width: 460.0, show_queue: true, visuals_height: 140.0, ..base },
             "Visualiser" => Layout {
                 show_sidebar: false,
@@ -121,6 +138,7 @@ impl Layout {
                 show_spectrogram: true,
                 show_scope: true,
                 show_needles: true,
+                show_radial: true,
                 ..base
             },
             "Compact" => Layout { show_now_playing: false, show_visuals: false, sidebar_width: 220.0, ..base },
@@ -188,6 +206,8 @@ pub struct Settings {
     pub dsp: crate::audio::dsp::DspSettings,
     /// Theme presets the user has saved or imported.
     pub custom_themes: Vec<CustomTheme>,
+    /// Layouts the user has saved, each named by its `preset` field.
+    pub custom_layouts: Vec<Layout>,
     /// Look for new, changed and removed files this often (minutes; 0 = only at start-up).
     pub rescan_minutes: u32,
     /// The user's own colours, by theme token (e.g. "centre-bg" = "#202024").
@@ -269,6 +289,7 @@ impl Default for Settings {
             colours: Default::default(),
             rescan_minutes: 15,
             custom_themes: Vec::new(),
+            custom_layouts: Vec::new(),
             dsp: Default::default(),
             local_volume: 0.7,
         }
@@ -306,6 +327,10 @@ impl Settings {
         }
         if text.as_deref().is_some_and(|t| !t.contains("local_volume =")) {
             s.local_volume = s.volume;
+        }
+        // The "Library" preset was renamed.
+        if s.layout.preset == "Library" {
+            s.layout.preset = Layout::DEFAULT_PRESET.to_string();
         }
         s.quick_outputs.resize(3, QuickOutput::default());
         s

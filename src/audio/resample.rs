@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Streaming wrapper around rubato's FFT resampler for devices that cannot run
 //! at the source rate. Only used when bit-perfect output is impossible.
 

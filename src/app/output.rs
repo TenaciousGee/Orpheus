@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Output selection (route + device), network players and the settings dialog.
 
 use super::*;
@@ -366,61 +369,5 @@ impl App {
         self.ui.set_show_rooms(false);
         self.remote_state = RemoteStatus::default();
         self.restore_output_volume();
-    }
-
-    // ------------------------------------------------------------------
-    // Mood mixes go straight to the queue (or a new playlist).
-
-    pub(super) fn open_mood(&mut self) {
-        self.genres = std::iter::once("Any genre".to_string())
-            .chain(self.lib.genres().unwrap_or_default().into_iter().map(|(g, n)| format!("{g}  ({n})")))
-            .collect();
-        let model: Vec<SharedString> = self.genres.iter().map(ss).collect();
-        self.ui.set_genres(ModelRc::from(Rc::new(VecModel::from(model))));
-        self.ui.set_genre_choice(0);
-        self.ui.set_show_mood(true);
-    }
-
-    pub(super) fn generate_mood(&mut self, save: bool) {
-        let mood_name = self.ui.get_mood_choice().to_string();
-        let gi = self.ui.get_genre_choice();
-        let genre =
-            if gi > 0 { self.genres.get(gi as usize).map(|g| g.rsplit_once("  (").map(|x| x.0).unwrap_or(g).to_string()) } else { None };
-        if mood_name.is_empty() && genre.is_none() {
-            self.toast("Pick a mood or a genre first");
-            return;
-        }
-        let req = mood::Request {
-            mood: Some(mood_name.clone()).filter(|m| !m.is_empty()),
-            genre: genre.clone(),
-            target_minutes: self.ui.get_mood_minutes().max(5) as u32,
-            favour_rated: if self.ui.get_mood_favour_rated() { 0.6 } else { 0.0 },
-            freshness: if self.ui.get_mood_fresh() { 0.6 } else { 0.0 },
-            ..Default::default()
-        };
-        let title = match (&req.mood, &genre) {
-            (Some(m), Some(g)) => format!("{m} {g}"),
-            (Some(m), None) => format!("{m} mix"),
-            (None, Some(g)) => format!("{g} mix"),
-            _ => "Mix".into(),
-        };
-        self.ui.set_show_mood(false);
-        let all = self.lib.all_tracks().unwrap_or_default();
-        let ids = mood::generate(&all, &req, &mut rand::thread_rng());
-        if ids.is_empty() {
-            self.toast("Nothing in your library matches that yet. Try a broader genre.");
-            return;
-        }
-        if save {
-            if let Ok(pid) = self.lib.create_playlist(&title, &PlaylistKind::Static) {
-                let _ = self.lib.append_to_playlist(pid, &ids);
-                self.refresh_playlist_tree();
-                self.open_playlist_tab(pid);
-                self.toast(&format!("Created \u{201C}{title}\u{201D} ({} tracks)", ids.len()));
-            }
-        } else {
-            self.play_collection(&ids, 0);
-            self.select_main_tab(0);
-        }
     }
 }

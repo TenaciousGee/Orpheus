@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
 description = "Audiophile music player for Linux"
+license = "GPL-3.0-or-later"
+readme = "README.md"
+keywords = ["audio", "music-player", "bit-perfect", "sonos", "linux"]
+categories = ["multimedia::audio"]
 
 [dependencies]
 anyhow = "1"

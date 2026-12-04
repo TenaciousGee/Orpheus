@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Waveform overview for the seek bar, cached on disk.
 
 use crate::model::Track;

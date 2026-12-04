@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Centre panel: the play queue (tab 0) and open playlists (further tabs),
 //! plus everything that starts or changes playback.
 

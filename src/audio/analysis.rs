@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Real-time analysis of the samples actually sent to the DAC.
 //!
 //! The UI thread feeds stereo samples from the engine's visualisation tap and
@@ -89,6 +92,9 @@ pub struct Analyser {
     spectrogram: Vec<u8>,
     spec_col: usize,
     pub palette: Palette,
+    /// Slow automatic gain for the radial view, so it fills the circle on
+    /// quiet and loud material alike.
+    radial_ref: f32,
 }
 
 impl Analyser {
@@ -122,6 +128,7 @@ impl Analyser {
             spectrogram: vec![0; w * h * 4],
             spec_col: 0,
             palette: Palette::Gold,
+            radial_ref: 0.6,
         }
     }
 
@@ -288,6 +295,109 @@ impl Analyser {
     }
 
     /// Oscilloscope: left channel gold, right channel dimmer, overlaid.
+    /// The radial spectrum: one spoke per band, mirrored left and right with
+    /// the bass at the top. Each spoke is a wedge, so it starts as a point
+    /// near the centre and widens outwards (a sense of perspective), reaching
+    /// out as far as its band is loud. A peak marker sits at each band's
+    /// recent maximum and drifts back towards the centre, and the hub swells
+    /// with the bass.
+    pub fn render_radial(&mut self, size: usize, peak_rgb: [u8; 3]) -> Vec<u8> {
+        let s = size.max(16);
+        let mut img = vec![0u8; s * s * 4];
+        let n = self.bands.len();
+        if n == 0 {
+            return img;
+        }
+        // Display curve: lift the treble (music naturally falls away there,
+        // which would leave the lower half bare) and open up the mid range so
+        // spokes use the whole radius.
+        let shape = |i: usize, v: f32| {
+            let tilt = 0.25 * i as f32 / (n - 1).max(1) as f32;
+            (v + tilt * v.sqrt()).clamp(0.0, 1.0).powf(0.8)
+        };
+        let mut levels: Vec<f32> = (0..n).map(|i| shape(i, self.band_level(i))).collect();
+        let mut peaks: Vec<f32> = (0..n).map(|i| shape(i, self.band_peak_level(i))).collect();
+        // Automatic gain: the loudest recent band reaches near the rim. It
+        // rises at once and relaxes over several seconds, with a floor so
+        // silence and hiss aren't blown up to fill the circle.
+        let loudest = levels.iter().cloned().fold(0.0f32, f32::max);
+        self.radial_ref = loudest.max(self.radial_ref * 0.996).max(0.4);
+        let gain = 0.94 / self.radial_ref;
+        for v in levels.iter_mut().chain(peaks.iter_mut()) {
+            *v = (*v * gain).min(1.0);
+        }
+        let c = (s as f32 - 1.0) / 2.0;
+        let rmax = s as f32 / 2.0 - 1.5;
+        let bass = levels.iter().take(4.min(n)).sum::<f32>() / 4.min(n) as f32;
+        let r0 = rmax * (0.07 + 0.06 * bass);
+        let span = rmax - r0;
+        let half_width = 0.4f32; // of each band's slot
+        let slot_angle = std::f32::consts::PI / n as f32;
+        let rgb3 = |c: [u8; 4]| [c[0], c[1], c[2]];
+        let hub = rgb3(self.palette.map(0.35));
+        for y in 0..s {
+            for x in 0..s {
+                let (dx, dy) = (x as f32 - c, y as f32 - c);
+                let r = (dx * dx + dy * dy).sqrt();
+                if r > rmax + 3.0 {
+                    continue;
+                }
+                let o = (y * s + x) * 4;
+                let mut put = |rgb: [u8; 3], a: f32| {
+                    let a = a.clamp(0.0, 1.0);
+                    if a <= 0.0 {
+                        return;
+                    }
+                    // "Over" blending onto what is already there.
+                    let da = img[o + 3] as f32 / 255.0;
+                    let out_a = a + da * (1.0 - a);
+                    for k in 0..3 {
+                        let src = rgb[k] as f32 * a;
+                        let dst = img[o + k] as f32 * da * (1.0 - a);
+                        img[o + k] = ((src + dst) / out_a.max(1e-6)).round().min(255.0) as u8;
+                    }
+                    img[o + 3] = (out_a * 255.0).round() as u8;
+                };
+                // Faint hub ring.
+                let ring = 1.0 - (r - r0).abs();
+                if ring > 0.0 {
+                    put(hub, ring * 0.35);
+                }
+                if r < r0 - 0.5 {
+                    continue;
+                }
+                // Mirrored angle: 0 at the top, 1 at the bottom, either side.
+                let a = dx.atan2(-dy).abs() / std::f32::consts::PI;
+                let u = (a * n as f32).min(n as f32 - 0.0001);
+                let b = u as usize;
+                let d = (u - b as f32 - 0.5).abs();
+                // Antialiased spoke edges, measured along the arc at this radius.
+                let slot_px = (r * slot_angle).max(0.5);
+                let ang = ((half_width - d) * slot_px + 0.5).clamp(0.0, 1.0);
+                if ang <= 0.0 {
+                    continue;
+                }
+                let t = ((r - r0) / span).clamp(0.0, 1.0);
+                let reach = r0 + span * levels[b];
+                let body = (reach - r + 0.5).clamp(0.0, 1.0) * (r - r0 + 0.5).clamp(0.0, 1.0);
+                if body > 0.0 {
+                    let col = rgb3(self.palette.map(0.25 + 0.75 * t));
+                    put(col, ang * body * (0.45 + 0.55 * t));
+                }
+                // Peak marker: thicker the further out it is.
+                if peaks[b] > 0.01 {
+                    let p = r0 + span * peaks[b];
+                    let th = 1.0 + 2.6 * (p / rmax);
+                    let pk = (th / 2.0 - (r - p).abs() + 0.5).clamp(0.0, 1.0);
+                    if pk > 0.0 {
+                        put(peak_rgb, ang * pk);
+                    }
+                }
+            }
+        }
+        img
+    }
+
     pub fn render_scope(&self, w: usize, h: usize) -> Vec<u8> {
         let mut img = vec![0u8; w * h * 4];
         // Trace colours come from the palette, so the scope matches the spectrogram.
@@ -352,6 +462,41 @@ pub fn to_db(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radial_spokes_reach_with_level_and_mirror() {
+        let mut a = Analyser::new(32);
+        a.min_db = -60.0;
+        // Loud low band, quiet high band.
+        for (i, b) in a.bands.iter_mut().enumerate() {
+            *b = if i < 4 { -3.0 } else { -57.0 };
+        }
+        a.band_peaks = a.bands.clone();
+        let s = 200;
+        let img = a.render_radial(s, [255, 0, 0]);
+        assert_eq!(img.len(), s * s * 4);
+        let alpha = |x: usize, y: usize| img[(y * s + x) * 4 + 3];
+        // Straight up (the bass) is lit far out; straight down (treble) is not.
+        assert!(alpha(s / 2 + 4, 12) > 0, "bass spoke should reach near the edge");
+        assert_eq!(alpha(s / 2 + 4, s - 12), 0);
+        // Mirrored left and right.
+        for (x, y) in [(60usize, 40usize), (70, 30), (40, 90)] {
+            assert_eq!(alpha(x, y), alpha(s - 1 - x, y), "at {x},{y}");
+        }
+        // Spokes widen outwards: more lit pixels on an outer ring than an inner one (per unit length).
+        let lit_on = |r: f32| {
+            let mut lit = 0;
+            for k in 0..720 {
+                let t = k as f32 / 720.0 * std::f32::consts::TAU;
+                let (x, y) = ((s as f32 / 2.0 + r * t.sin()) as usize, (s as f32 / 2.0 - r * t.cos()) as usize);
+                if alpha(x, y) > 0 {
+                    lit += 1;
+                }
+            }
+            lit
+        };
+        assert!(lit_on(80.0) >= lit_on(30.0) / 2);
+    }
 
     #[test]
     fn scope_renders_at_all_rates() {

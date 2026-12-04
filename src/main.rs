@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Orpheus: an audiophile music player for Linux.
 
 mod app;
@@ -21,10 +24,16 @@ pub const MPRIS_NAME: &str = "orpheus";
 
 slint::include_modules!();
 
+/// The licence notice shown by `--version` and in Settings > About.
+pub const NOTICE: &str = "Copyright (C) 2026 The Orpheus contributors\n\
+Licence GPLv3+: GNU GPL version 3 or later <https://www.gnu.org/licenses/gpl-3.0.html>.\n\
+This is free software: you are free to change and redistribute it.\n\
+There is NO WARRANTY, to the extent permitted by law.";
+
 fn main() -> anyhow::Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("--version" | "-V") => {
-            println!("orpheus {}", env!("CARGO_PKG_VERSION"));
+            println!("orpheus {}\n{}", env!("CARGO_PKG_VERSION"), NOTICE);
             return Ok(());
         }
         Some("--help" | "-h") => {

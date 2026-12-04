@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Sound processing: graphic equaliser, headphone crossfeed, balance and
 //! stereo width, and LADSPA plugins (the standard Linux audio plugin format,
 //! as used by the swh, CMT, Calf and TAP collections).

@@ -4,6 +4,7 @@
   <name>Orpheus</name>
   <summary>Audiophile music player with gapless, bit-perfect playback</summary>
   <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
   <launchable type="desktop-id">org.orpheus.Orpheus.desktop</launchable>
   <description>
     <p>Orpheus plays FLAC, MP3, AAC, ALAC, Vorbis, Opus, WavPack, WAV and AIFF with gapless,

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! M3U / M3U8 import and export.
 //!
 //! `.m3u8` is always UTF-8. Plain `.m3u` is written as UTF-8 as well (the

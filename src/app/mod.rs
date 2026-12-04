@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Application controller: owns the engine, library, play queue and UI state
 //! and wires Slint callbacks to them. Everything here runs on the UI thread;
 //! slow work (scanning, artwork, lyrics, waveforms, ReplayGain, network
@@ -29,8 +32,8 @@ use crate::model::{fmt_time, khz, PlaybackMode, RepeatMode, ReplayGainMode, Trac
 use crate::online::lyrics::Lyrics;
 use crate::online::upnp::{MediaServer, RemoteStatus, Renderer};
 use crate::online::{artwork, lyrics};
-use crate::playlist::{m3u, mood, queue::PlayQueue};
-use crate::{AppWindow, Band, LyricLine, Meter, MoodChip, TrackRow, TreeRow, VisualiserWindow};
+use crate::playlist::{m3u, queue::PlayQueue};
+use crate::{AppWindow, Band, LyricLine, Meter, TrackRow, TreeRow, VisualiserWindow};
 use crossbeam_channel::{Receiver, Sender};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use std::cell::RefCell;
@@ -201,7 +204,6 @@ pub struct App {
     room_volume_latest: std::sync::Arc<std::sync::atomic::AtomicU64>,
     remote_state: RemoteStatus,
     remote_started: Option<Instant>,
-    genres: Vec<String>,
 }
 
 impl App {
@@ -313,23 +315,22 @@ impl App {
             remote_name: None,
             remote_state: RemoteStatus::default(),
             remote_started: None,
-            genres: Vec::new(),
         };
         let app = Rc::new(RefCell::new(app));
         {
             let mut a = app.borrow_mut();
             a.ui.window().set_size(slint::LogicalSize::new(a.settings.window_width.max(900.0), a.settings.window_height.max(560.0)));
             a.ui.set_layout_presets(ModelRc::from(Rc::new(VecModel::from(Layout::PRESETS.iter().map(ss).collect::<Vec<_>>()))));
+            a.push_custom_layouts();
             a.init_theme();
             a.init_mpris();
+            a.ui.set_app_version(env!("CARGO_PKG_VERSION").into());
+            a.ui.set_app_notice(crate::NOTICE.into());
             a.load_plugin_descriptions();
             a.apply_dsp();
             a.apply_layout_to_ui();
             a.push_transport_flags();
             a.ui.set_volume(a.settings.volume);
-            a.ui.set_moods(ModelRc::from(Rc::new(VecModel::from(
-                mood::MOODS.iter().map(|m| MoodChip { name: ss(m.name), icon: ss(m.icon) }).collect::<Vec<_>>(),
-            ))));
             a.ui.set_ffmpeg_ok(crate::audio::decoder::ffmpeg_available());
             a.reload_library_tree();
             a.refresh_playlist_tree();
@@ -441,7 +442,6 @@ impl App {
                 a.prompt("new-playlist", "New playlist", "");
             }
             "auto" => a.open_auto(-1),
-            "mood" => a.open_mood(),
             "import" => a.import_playlist(),
             _ => {}
         });
@@ -497,17 +497,35 @@ impl App {
 
         // Layout & visuals
         on!(on_layout_preset_chosen, |a, p: SharedString| {
-            a.settings.layout = Layout { left_tabs: a.settings.layout.left_tabs.clone(), ..Layout::preset(&p) };
+            let was_detached = a.settings.layout.visuals_detached;
+            a.settings.layout = match a.settings.custom_layouts.iter().find(|l| l.preset == p.as_str()) {
+                // A saved layout comes back exactly as it was saved.
+                Some(saved) => saved.clone(),
+                None => Layout { left_tabs: a.settings.layout.left_tabs.clone(), ..Layout::preset(&p) },
+            };
+            let detached = a.settings.layout.visuals_detached;
+            if detached != was_detached {
+                a.settings.layout.visuals_detached = was_detached;
+                a.set_detached(detached);
+            }
             a.apply_layout_to_ui();
             a.settings.save();
         });
+        on!(on_layout_action, |a, act: SharedString, name: SharedString| a.layout_action(&act, &name));
         on!(on_layout_changed, |a| a.read_layout_from_ui());
+        // Click a synced lyric line to jump to it.
+        on!(on_lyric_seek, |a, ms: i32| {
+            if a.now.is_some() {
+                a.seek_ms(ms.max(0) as u64);
+            }
+        });
         on!(on_toggle_visual, |a, k: SharedString| {
             let l = &mut a.settings.layout;
             match k.as_str() {
                 "spectrum" => l.show_spectrum = !l.show_spectrum,
                 "spectrogram" => l.show_spectrogram = !l.show_spectrogram,
                 "scope" => l.show_scope = !l.show_scope,
+                "radial" => l.show_radial = !l.show_radial,
                 "needles" => l.show_needles = !l.show_needles,
                 _ => l.show_meters = !l.show_meters,
             }
@@ -542,6 +560,10 @@ impl App {
         on!(on_refresh_quick_choices, |a| a.build_quick_choices());
         on!(on_dock_visuals_internal, |a| a.dock_visuals());
         on!(on_reset_clip, |a| a.analyser.clipped = [false; 2]);
+        // Stored outside the app state: Slint can report the size while the
+        // app is mid-update (e.g. as the visuals window opens), and borrowing
+        // the app again there would panic.
+        ui.on_radial_size(|s| set_radial_px(false, s));
 
         // Settings
         on!(on_open_settings, |a, tab: i32| a.open_settings(tab));
@@ -574,7 +596,6 @@ impl App {
         on!(on_add_player, |a, s: SharedString| a.add_player(&s));
 
         // Dialogs
-        on!(on_generate_mood, |a, save: bool| a.generate_mood(save));
         on!(on_open_auto, |a, id: i32| a.open_auto(id as i64));
         on!(on_save_auto, |a| a.save_auto());
         {
@@ -798,6 +819,19 @@ impl App {
             None
         };
         let scope = if l.show_scope { Some(rgba_image(480, 160, &self.analyser.render_scope(480, 160))) } else { None };
+        let radial = if l.show_radial {
+            let peak = crate::themes::rgb(self.theme.get("needle"));
+            // Physical pixels at the size shown (capped to keep it cheap).
+            let detached = self.settings.layout.visuals_detached;
+            let scale = match (detached, &self.vis_win) {
+                (true, Some(w)) => w.window().scale_factor(),
+                _ => self.ui.window().scale_factor(),
+            };
+            let size = ((radial_px(detached) * scale).round() as usize).clamp(48, 720);
+            Some(rgba_image(size as u32, size as u32, &self.analyser.render_radial(size, peak)))
+        } else {
+            None
+        };
         let note = format!("{} kHz", khz(self.analyser.rate));
         let detached = self.settings.layout.visuals_detached;
         if !detached {
@@ -808,6 +842,9 @@ impl App {
             }
             if let Some(i) = &scope {
                 self.ui.set_scope(i.clone());
+            }
+            if let Some(i) = &radial {
+                self.ui.set_radial(i.clone());
             }
             self.ui.set_rate_note(ss(&note));
         }
@@ -821,6 +858,9 @@ impl App {
                 }
                 if let Some(i) = scope {
                     w.set_scope(i);
+                }
+                if let Some(i) = radial {
+                    w.set_radial(i);
                 }
                 w.set_rate_note(ss(note));
             }
@@ -1156,8 +1196,25 @@ impl App {
         let (rows, src, idx) = match &self.lyrics {
             Some(l) => {
                 let cur = self.last_lyric;
-                let rows: Vec<LyricLine> =
-                    l.lines().into_iter().enumerate().map(|(i, s)| LyricLine { text: ss(s), active: Some(i) == cur }).collect();
+                let rows: Vec<LyricLine> = if l.synced.is_empty() {
+                    l.lines()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, s)| LyricLine { text: ss(s), active: Some(i) == cur, ..Default::default() })
+                        .collect()
+                } else {
+                    l.synced
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (ms, s))| LyricLine {
+                            text: ss(s),
+                            active: Some(i) == cur,
+                            ms: (*ms).min(i32::MAX as u64) as i32,
+                            timed: true,
+                            time: ss(&format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)),
+                        })
+                        .collect()
+                };
                 (rows, l.source.clone(), cur.map(|c| c as i32).unwrap_or(-1))
             }
             None => (Vec::new(), String::new(), -1),
@@ -1182,6 +1239,10 @@ impl App {
         if name.is_empty() {
             return;
         }
+        if kind == "save-layout" && Layout::is_builtin(name) {
+            self.toast(&format!("\u{201C}{name}\u{201D} is a built-in layout. Please choose another name."));
+            return;
+        }
         if kind == "save-theme" {
             if self.save_theme_preset(name) {
                 self.ui.set_show_prompt(false);
@@ -1202,6 +1263,8 @@ impl App {
                 }
                 Err(e) => self.toast(&format!("Could not create playlist: {e}")),
             }
+        } else if kind == "save-layout" {
+            self.save_layout(name);
         } else if let Some(id) = kind.strip_prefix("rename:").and_then(|s| s.parse().ok()) {
             let _ = self.lib.rename_playlist(id, name);
             self.refresh_playlist_tree();
@@ -1340,9 +1403,6 @@ impl App {
         self.toast(&msg);
     }
 
-    // ------------------------------------------------------------------
-    // Mood generator
-
     fn calc_replaygain(&mut self, ids: Vec<TrackId>, as_albums: bool) {
         if ids.is_empty() {
             return;
@@ -1466,7 +1526,6 @@ impl App {
         let l = self.settings.layout.clone();
         let ui = &self.ui;
         ui.set_layout_preset(ss(&l.preset));
-        ui.set_layout_preset_index(Layout::PRESETS.iter().position(|p| *p == l.preset).map(|i| i as i32).unwrap_or(0));
         ui.set_show_sidebar(l.show_sidebar);
         ui.set_show_now_playing(l.show_now_playing);
         ui.set_show_visuals(l.show_visuals);
@@ -1476,6 +1535,7 @@ impl App {
         ui.set_show_spectrum(l.show_spectrum);
         ui.set_show_spectrogram(l.show_spectrogram);
         ui.set_show_scope(l.show_scope);
+        ui.set_show_radial(l.show_radial);
         ui.set_show_meters(l.show_meters);
         ui.set_show_needles(l.show_needles);
         ui.set_sidebar_width(l.sidebar_width);
@@ -1485,6 +1545,7 @@ impl App {
             w.set_show_spectrum(l.show_spectrum);
             w.set_show_spectrogram(l.show_spectrogram);
             w.set_show_scope(l.show_scope);
+            w.set_show_radial(l.show_radial);
             w.set_show_meters(l.show_meters);
             w.set_show_needles(l.show_needles);
         }
@@ -1494,11 +1555,65 @@ impl App {
         }
     }
 
+    fn push_custom_layouts(&self) {
+        let names: Vec<SharedString> = self.settings.custom_layouts.iter().map(|l| ss(&l.preset)).collect();
+        self.ui.set_layout_custom(ModelRc::from(Rc::new(VecModel::from(names))));
+    }
+
+    fn layout_action(&mut self, act: &str, name: &str) {
+        match act {
+            "save" => {
+                // Suggest the current layout's name if it's one of the user's own.
+                let cur = &self.settings.layout.preset;
+                let suggestion = if Layout::is_builtin(cur) { "My layout".to_string() } else { cur.clone() };
+                self.prompt("save-layout", "Save the current layout", &suggestion);
+            }
+            "delete" => {
+                self.settings.custom_layouts.retain(|l| l.preset != name);
+                self.push_custom_layouts();
+                self.settings.save();
+                self.toast(&format!("Deleted the \u{201C}{name}\u{201D} layout"));
+            }
+            _ => {}
+        }
+    }
+
+    /// Save everything about the layout as it is now under `name`, replacing
+    /// a saved layout of the same name.
+    fn save_layout(&mut self, name: &str) {
+        self.read_layout_from_ui();
+        let name = match self.settings.custom_layouts.iter().find(|l| l.preset.eq_ignore_ascii_case(name)) {
+            Some(l) => l.preset.clone(),
+            None => name.to_string(),
+        };
+        let saved = Layout { preset: name.clone(), ..self.settings.layout.clone() };
+        let replaced = match self.settings.custom_layouts.iter_mut().find(|l| l.preset == name) {
+            Some(l) => {
+                *l = saved.clone();
+                true
+            }
+            None => {
+                self.settings.custom_layouts.push(saved.clone());
+                false
+            }
+        };
+        self.settings.layout = saved;
+        self.push_custom_layouts();
+        self.apply_layout_to_ui();
+        self.settings.save();
+        self.toast(&if replaced {
+            format!("Updated the \u{201C}{name}\u{201D} layout")
+        } else {
+            format!("Saved the \u{201C}{name}\u{201D} layout")
+        });
+    }
+
     fn read_layout_from_ui(&mut self) {
         let ui = &self.ui;
         let l = &mut self.settings.layout;
         l.show_sidebar = ui.get_show_sidebar();
         l.show_now_playing = ui.get_show_now_playing();
+        l.show_lyrics = ui.get_show_lyrics();
         l.show_visuals = ui.get_show_visuals();
         l.sidebar_width = ui.get_sidebar_width();
         l.right_width = ui.get_right_width();
@@ -1518,6 +1633,7 @@ impl App {
                                 ui.invoke_dock_visuals_internal();
                             }
                         });
+                        w.on_radial_size(|s| set_radial_px(true, s));
                         let weak = self.ui.as_weak();
                         w.on_reset_clip(move || {
                             if let Some(ui) = weak.upgrade() {
@@ -1553,6 +1669,7 @@ impl App {
                 w.set_show_spectrum(l.show_spectrum);
                 w.set_show_spectrogram(l.show_spectrogram);
                 w.set_show_scope(l.show_scope);
+                w.set_show_radial(l.show_radial);
                 w.set_show_meters(l.show_meters);
                 w.set_show_needles(l.show_needles);
                 w.set_visual_source(self.ui.get_visual_source());
@@ -1644,4 +1761,21 @@ fn sort_tracks(v: &mut [Track], key: &str) {
     if desc {
         v.reverse();
     }
+}
+
+thread_local! {
+    /// Shown size of the radial tile in logical px: [docked, own window].
+    static RADIAL_PX: std::cell::Cell<[f32; 2]> = const { std::cell::Cell::new([200.0, 300.0]) };
+}
+
+fn set_radial_px(window: bool, s: f32) {
+    RADIAL_PX.with(|c| {
+        let mut v = c.get();
+        v[window as usize] = s.max(32.0);
+        c.set(v);
+    });
+}
+
+fn radial_px(window: bool) -> f32 {
+    RADIAL_PX.with(|c| c.get()[window as usize])
 }

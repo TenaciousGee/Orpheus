@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! The tag editor: change title, artist, album and the rest for one song or
 //! many at once, and set or remove embedded cover art.
 

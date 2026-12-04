@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Symphonia-based decoder producing interleaved `i32` PCM.
 //!
 //! Integer PCM sources are shifted into the top of an `i32` by Symphonia, so

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! MPRIS 2 over D-Bus: lets the desktop (KDE Plasma's media controls, the
 //! GNOME top bar, lock screens, keyboard media keys, KDE Connect and so on)
 //! see what Orpheus is playing and control it.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Search / autoplaylist query language, compiled to an SQL WHERE clause.
 //!
 //! ```text

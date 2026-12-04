@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 import { Theme, Icons } from "theme.slint";
 import { SectionLabel, IconButton, Icon } from "widgets.slint";
 
@@ -33,6 +36,8 @@ component Tile inherits Rectangle {
         x: parent.width - self.width - 10px;
         y: 7px;
         text: root.note;
+        // Only when there's room beside the title.
+        visible: root.width > 150px;
         color: Theme.glass-text;
         font-size: 10px;
     }
@@ -74,13 +79,15 @@ component Spectrum inherits Tile {
 
 component ImageTile inherits Tile {
     in property <image> img;
+    in property <bool> square;
     Image {
         x: 1px;
-        y: 24px;
+        // A square (round) image can rise into the title row: its corners are empty.
+        y: root.square ? 4px : 24px;
         width: parent.width - 2px;
-        height: parent.height - 25px;
+        height: parent.height - (root.square ? 8px : 25px);
         source: root.img;
-        image-fit: fill;
+        image-fit: root.square ? ImageFit.contain : ImageFit.fill;
         image-rendering: smooth;
     }
 }
@@ -362,9 +369,11 @@ export component VisualPanel inherits Rectangle {
     in property <Meter> right;
     in property <image> spectrogram;
     in property <image> scope;
+    in property <image> radial;
     in property <bool> show-spectrum: true;
     in property <bool> show-spectrogram: true;
     in property <bool> show-scope: true;
+    in property <bool> show-radial: false;
     in property <bool> show-meters: true;
     in property <bool> show-needles: false;
     // Set while a network player plays: where the visuals come from, or why they can't.
@@ -375,6 +384,7 @@ export component VisualPanel inherits Rectangle {
     callback toggle-detach();
     callback reset-clip();
     callback toggle(string);
+    callback radial-size(float);
     background: Theme.glass;
 
     VerticalLayout {
@@ -393,6 +403,7 @@ export component VisualPanel inherits Rectangle {
                 { key: "spectrum", label: "Spectrum", on: root.show-spectrum },
                 { key: "spectrogram", label: "Spectrogram", on: root.show-spectrogram },
                 { key: "scope", label: "Oscilloscope", on: root.show-scope },
+                { key: "radial", label: "Radial", on: root.show-radial },
                 { key: "meters", label: "Meters", on: root.show-meters },
                 { key: "needles", label: "Vintage VU", on: root.show-needles },
             ]: Rectangle {
@@ -447,17 +458,33 @@ export component VisualPanel inherits Rectangle {
             if root.show-spectrum: Spectrum {
                 bands: root.bands;
                 note: root.rate-note;
+                min-width: 100px;
                 horizontal-stretch: 2;
             }
             if root.show-spectrogram: ImageTile {
                 title: "SPECTROGRAM";
                 img: root.spectrogram;
+                min-width: 100px;
                 horizontal-stretch: 2;
             }
             if root.show-scope: ImageTile {
                 title: "OSCILLOSCOPE";
                 img: root.scope;
+                min-width: 100px;
                 horizontal-stretch: 1.5;
+            }
+            if root.show-radial: ImageTile {
+                title: "RADIAL";
+                img: root.radial;
+                square: true;
+                // Drawn at the size it is shown, so it stays sharp.
+                changed width => { root.radial-size(min(self.width - 2px, self.height - 8px) / 1px); }
+                changed height => { root.radial-size(min(self.width - 2px, self.height - 8px) / 1px); }
+                init => { root.radial-size(min(self.width - 2px, self.height - 8px) / 1px); }
+                // Prefers to be square, but gives way to the other views.
+                min-width: 110px;
+                preferred-width: max(110px, min(220px, root.height - 20px));
+                horizontal-stretch: 1;
             }
             if root.show-meters: Meters {
                 left: root.left;
@@ -472,7 +499,7 @@ export component VisualPanel inherits Rectangle {
                 min-width: 300px;
                 horizontal-stretch: 1.6;
             }
-            if !root.show-spectrum && !root.show-spectrogram && !root.show-scope && !root.show-meters && !root.show-needles: Text {
+            if !root.show-spectrum && !root.show-spectrogram && !root.show-scope && !root.show-meters && !root.show-needles && !root.show-radial: Text {
                 text: "All visualisations are hidden. Pick one above.";
                 color: Theme.glass-text;
                 horizontal-alignment: center;
@@ -518,9 +545,11 @@ export component VisualiserWindow inherits Window {
     in property <Meter> right;
     in property <image> spectrogram;
     in property <image> scope;
+    in property <image> radial;
     in property <bool> show-spectrum: true;
     in property <bool> show-spectrogram: true;
     in property <bool> show-scope: true;
+    in property <bool> show-radial: false;
     in property <bool> show-meters: true;
     in property <bool> show-needles: false;
     // Set while a network player plays: where the visuals come from, or why they can't.
@@ -531,6 +560,7 @@ export component VisualiserWindow inherits Window {
     callback dock();
     callback reset-clip();
     callback toggle(string);
+    callback radial-size(float);
     VerticalLayout {
         Rectangle {
             height: 30px;
@@ -551,9 +581,11 @@ export component VisualiserWindow inherits Window {
             right: root.right;
             spectrogram: root.spectrogram;
             scope: root.scope;
+            radial: root.radial;
             show-spectrum: root.show-spectrum;
             show-spectrogram: root.show-spectrogram;
             show-scope: root.show-scope;
+            show-radial: root.show-radial;
             show-meters: root.show-meters;
             show-needles: root.show-needles;
             visual-source: root.visual-source;
@@ -562,6 +594,7 @@ export component VisualiserWindow inherits Window {
             detached: true;
             toggle-detach => { root.dock(); }
             reset-clip => { root.reset-clip(); }
+            radial-size(s) => { root.radial-size(s); }
             toggle(k) => { root.toggle(k); }
         }
     }

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
 //! Output routes and devices.
 //!
 //! An output is chosen in two steps: the *route* (how audio reaches the

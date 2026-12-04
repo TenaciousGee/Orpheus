@@ -1,4 +1,7 @@
-import { LineEdit, ComboBox, SpinBox, ListView, TabWidget, Palette, ScrollView } from "std-widgets.slint";
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Orpheus contributors
+
+import { LineEdit, ComboBox, SpinBox, ListView, TabWidget, Palette, ScrollView, AboutSlint } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
 export { Theme }
 import { Icon, IconButton, PlayButton, Stars, Chip, Badge, GoldSlider, Splitter, HSplitter, SectionLabel, MenuItem, GoldButton, GoldCheck, TipArea, Tip, EqFader } from "widgets.slint";
@@ -31,7 +34,7 @@ export struct TreeRow {
     depth: int,
     expandable: bool,
     expanded: bool,
-    kind: string,     // header, artist, album, song, playlist, auto, mood
+    kind: string,     // header, artist, album, song, playlist, auto
     selected: bool,
     droppable: bool,  // static playlists accept drops
     guides: [int],    // branch lines per level: 0 none, 1 pass-through, 2 branch, 3 last branch
@@ -43,6 +46,9 @@ export struct TreeRow {
 export struct LyricLine {
     text: string,
     active: bool,
+    ms: int,          // start time of a synced line
+    timed: bool,      // synced, so clicking it can seek
+    time: string,     // "1:23", shown on hover
 }
 
 export struct QuickOut {
@@ -186,11 +192,6 @@ component OutputSelector inherits Rectangle {
             }
         }
     }
-}
-
-export struct MoodChip {
-    name: string,
-    icon: string,
 }
 
 global Drag {
@@ -541,9 +542,9 @@ component TreeRowView inherits Rectangle {
             y: (parent.height - 13px) / 2;
             width: 13px;
             height: 13px;
-            filled: root.data.kind == "mood" || root.data.kind == "auto";
-            commands: root.data.kind == "artist" ? Icons.person : root.data.kind == "album" ? Icons.disc : root.data.kind == "playlist" ? Icons.list : root.data.kind == "auto" ? Icons.bolt : root.data.kind == "mood" ? Icons.sparkle : Icons.note;
-            tint: root.data.selected ? Theme.accent : root.data.kind == "auto" || root.data.kind == "mood" ? Theme.accent-deep : root.data.kind == "song" ? Theme.text-faint : Theme.text-dim;
+            filled: root.data.kind == "auto";
+            commands: root.data.kind == "artist" ? Icons.person : root.data.kind == "album" ? Icons.disc : root.data.kind == "playlist" ? Icons.list : root.data.kind == "auto" ? Icons.bolt : Icons.note;
+            tint: root.data.selected ? Theme.accent : root.data.kind == "auto" ? Theme.accent-deep : root.data.kind == "song" ? Theme.text-faint : Theme.text-dim;
         }
         Rectangle {
             horizontal-stretch: 1;
@@ -644,7 +645,6 @@ component LeftPane inherits Rectangle {
                 }
             }
             IconButton { tooltip: "New auto-playlist"; icon: Icons.bolt; clicked => { root.pl-button("auto"); } }
-            IconButton { tooltip: "Mood and genre mix"; icon: Icons.sparkle; clicked => { root.pl-button("mood"); } }
             IconButton { tooltip: "Import M3U / M3U8 playlists"; icon: Icons.import; filled: false; clicked => { root.pl-button("import"); } }
         }
         ListView {
@@ -919,6 +919,7 @@ export component AppWindow inherits Window {
     in property <Meter> meter-r;
     in property <image> spectrogram;
     in property <image> scope;
+    in property <image> radial;
     in property <string> rate-note;
 
     // ---- Layout ----
@@ -931,6 +932,7 @@ export component AppWindow inherits Window {
     in-out property <bool> show-spectrum: true;
     in-out property <bool> show-spectrogram;
     in-out property <bool> show-scope;
+    in-out property <bool> show-radial;
     in-out property <bool> show-meters: true;
     in-out property <bool> show-needles: false;
     in property <string> visual-source;
@@ -938,9 +940,9 @@ export component AppWindow inherits Window {
     in-out property <length> sidebar-width: 280px;
     in-out property <length> right-width: 320px;
     in-out property <length> visuals-height: 170px;
-    in property <[string]> layout-presets: ["Library", "Now Playing", "Visualiser", "Compact", "Studio"];
-    in-out property <string> layout-preset: "Library";
-    in-out property <int> layout-preset-index: 0;
+    in property <[string]> layout-presets: ["Orpheus Default", "Now Playing", "Visualiser", "Compact", "Studio"];
+    in-out property <string> layout-preset: "Orpheus Default";
+    in property <[string]> layout-custom;
     in property <[QuickOut]> quick-outputs: [{ kind: "dac" }, { kind: "headphones" }, { kind: "network" }];
 
     // ---- Status ----
@@ -1015,14 +1017,6 @@ export component AppWindow inherits Window {
     in property <bool> ffmpeg-ok: true;
 
     // ---- Dialogs ----
-    in-out property <bool> show-mood;
-    in property <[MoodChip]> moods;
-    in property <[string]> genres;
-    in-out property <int> mood-minutes: 60;
-    in-out property <string> mood-choice;
-    in-out property <int> genre-choice;
-    in-out property <bool> mood-favour-rated: true;
-    in-out property <bool> mood-fresh: true;
     in-out property <bool> show-auto;
     in-out property <string> auto-name;
     in-out property <string> auto-query;
@@ -1033,7 +1027,7 @@ export component AppWindow inherits Window {
     in property <string> prompt-title;
     in property <string> prompt-kind;
     in-out property <string> prompt-text;
-    in property <string> menu-kind;   // what the tree context menu is for: lib, playlist, auto, mood
+    in property <string> menu-kind;   // what the tree context menu is for: lib, playlist, auto
 
     // ---- Callbacks ----
     callback play-pause();
@@ -1074,7 +1068,9 @@ export component AppWindow inherits Window {
     callback now-rate(int);
     callback now-love();
     callback now-action(string);
+    callback lyric-seek(int);
     callback layout-preset-chosen(string);
+    callback layout-action(string, string);   // "save" / "delete", name
     callback quick-output(int);
     callback theme-chosen(int);
     callback accent-chosen(int);
@@ -1126,6 +1122,8 @@ export component AppWindow inherits Window {
     callback dsp-filter(string);
     in property <bool> dsp-plugins-found;
     in property <bool> dsp-on;
+    in property <string> app-version;
+    in property <string> app-notice;
     callback quick-choice-changed(int, int);
     callback refresh-quick-choices();
     callback layout-changed();
@@ -1133,6 +1131,7 @@ export component AppWindow inherits Window {
     callback detach-visuals();
     callback dock-visuals-internal();
     callback reset-clip();
+    callback radial-size(float);
     callback open-settings(int);
     callback apply-settings();
     callback add-root();
@@ -1142,7 +1141,6 @@ export component AppWindow inherits Window {
     callback refresh-devices();
     callback discover-renderers();
     callback add-player(string);
-    callback generate-mood(bool);
     callback open-auto(int);
     callback save-auto();
     pure callback auto-preview(string) -> int;
@@ -1410,13 +1408,44 @@ export component AppWindow inherits Window {
                             height: 22px;
                             vertical-alignment: center;
                         }
-                        for p[pi] in root.layout-presets: MenuItem {
+                        for p in root.layout-presets: MenuItem {
                             text: p;
-                            icon: pi == root.layout-preset-index ? Icons.chevron-right : "";
-                            clicked => {
-                                root.layout-preset-index = pi;
-                                root.layout-preset-chosen(p);
+                            icon: p == root.layout-preset ? Icons.chevron-right : "";
+                            clicked => { root.layout-preset-chosen(p); }
+                        }
+                        if root.layout-custom.length > 0: Rectangle { height: 1px; background: Theme.line; }
+                        if root.layout-custom.length > 0: Text {
+                            text: "  MY LAYOUTS";
+                            color: Theme.text-faint;
+                            font-size: 9.5px;
+                            letter-spacing: 1.2px;
+                            height: 22px;
+                            vertical-alignment: center;
+                        }
+                        for p in root.layout-custom: Rectangle {
+                            height: 30px;
+                            MenuItem {
+                                width: parent.width;
+                                text: p;
+                                icon: p == root.layout-preset ? Icons.chevron-right : "";
+                                clicked => { root.layout-preset-chosen(p); }
                             }
+                            IconButton {
+                                x: parent.width - self.width - 2px;
+                                width: 26px;
+                                height: 30px;
+                                icon: Icons.trash;
+                                filled: false;
+                                icon-size: 13px;
+                                tooltip: "Delete this layout";
+                                clicked => { root.layout-action("delete", p); }
+                            }
+                        }
+                        Rectangle { height: 1px; background: Theme.line; }
+                        MenuItem {
+                            text: "Save current layout\u{2026}";
+                            icon: Icons.plus;
+                            clicked => { root.layout-action("save", ""); }
                         }
                     }
                 }
@@ -1818,9 +1847,11 @@ export component AppWindow inherits Window {
                     right: root.meter-r;
                     spectrogram: root.spectrogram;
                     scope: root.scope;
+                    radial: root.radial;
                     show-spectrum: root.show-spectrum;
                     show-spectrogram: root.show-spectrogram;
                     show-scope: root.show-scope;
+                    show-radial: root.show-radial;
                     show-meters: root.show-meters;
                     show-needles: root.show-needles;
                     visual-source: root.visual-source;
@@ -1829,6 +1860,7 @@ export component AppWindow inherits Window {
                     detached: false;
                     toggle-detach => { root.detach-visuals(); }
                     reset-clip => { root.reset-clip(); }
+                    radial-size(s) => { root.radial-size(s); }
                     toggle(k) => { root.toggle-visual(k); }
                 }
             }
@@ -1930,9 +1962,27 @@ export component AppWindow inherits Window {
                     }
                     HorizontalLayout {
                         height: 26px;
-                        SectionLabel { text: "LYRICS"; vertical-alignment: center; }
-                        Rectangle { horizontal-stretch: 1; }
+                        spacing: 2px;
+                        // Click the heading (or the arrow) to show or hide the lyrics.
                         IconButton {
+                            tooltip: root.show-lyrics ? "Hide lyrics" : "Show lyrics";
+                            icon: root.show-lyrics ? Icons.chevron-down : Icons.chevron-right;
+                            filled: false;
+                            icon-size: 13px;
+                            width: 20px;
+                            height: 26px;
+                            clicked => { root.show-lyrics = !root.show-lyrics; root.layout-changed(); }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            SectionLabel { x: 0; height: parent.height; text: "LYRICS"; vertical-alignment: center; }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.show-lyrics = !root.show-lyrics; root.layout-changed(); }
+                            }
+                        }
+                        // Only needed when nothing was found locally or online.
+                        if root.show-lyrics && root.lyrics.length == 0 && root.has-track: IconButton {
                             tooltip: "Search for lyrics online";
                             icon: Icons.search;
                             filled: false;
@@ -1941,7 +1991,8 @@ export component AppWindow inherits Window {
                             clicked => { root.now-action("fetch-lyrics"); }
                         }
                     }
-                    Rectangle {
+                    if !root.show-lyrics: Rectangle { vertical-stretch: 1; }
+                    if root.show-lyrics: Rectangle {
                         vertical-stretch: 1;
                         clip: true;
                         if root.lyrics.length == 0: Text {
@@ -1952,20 +2003,44 @@ export component AppWindow inherits Window {
                             wrap: word-wrap;
                             font-size: 12px;
                         }
-                        Flickable {
+                        lyric-flick := Flickable {
+                            // Where the current line sits, a third of the way down.
+                            property <length> follow-y: root.lyric-index < 0 ? 0px : min(0px, -(root.lyric-index * 26px) + self.height * 0.35);
                             content-height: root.lyrics.length * 26px + self.height;
-                            content-y: root.lyric-index < 0 ? 0px : min(0px, -(root.lyric-index * 26px) + self.height * 0.35);
+                            // Followed imperatively rather than bound, so scrolling by
+                            // hand doesn't stop it: the next line brings it back.
+                            changed follow-y => { self.content-y = self.follow-y; }
+                            init => { self.content-y = self.follow-y; }
                             animate content-y { duration: 350ms; easing: ease-out; }
-                            for l[i] in root.lyrics: Text {
+                            for l[i] in root.lyrics: Rectangle {
                                 y: i * 26px;
                                 width: parent.width;
                                 height: 26px;
-                                text: l.text;
-                                color: l.active ? Theme.accent-bright : (root.lyric-index >= 0 ? Theme.text-faint : Theme.text-dim);
-                                font-size: l.active ? 14.5px : 13px;
-                                font-weight: l.active ? 600 : 400;
-                                vertical-alignment: center;
-                                overflow: elide;
+                                border-radius: 5px;
+                                background: line-ta.has-hover && l.timed ? Theme.hover : transparent;
+                                Text {
+                                    x: 4px;
+                                    width: parent.width - (line-ta.has-hover && l.timed ? 44px : 8px);
+                                    text: l.text;
+                                    color: l.active ? Theme.accent-bright : (line-ta.has-hover && l.timed) ? Theme.text : (root.lyric-index >= 0 ? Theme.text-faint : Theme.text-dim);
+                                    font-size: l.active ? 14.5px : 13px;
+                                    font-weight: l.active ? 600 : 400;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                if line-ta.has-hover && l.timed: Text {
+                                    x: parent.width - self.width - 6px;
+                                    text: l.time;
+                                    color: Theme.accent;
+                                    font-size: 10.5px;
+                                    vertical-alignment: center;
+                                    height: parent.height;
+                                }
+                                line-ta := TouchArea {
+                                    enabled: l.timed && root.has-track;
+                                    mouse-cursor: self.enabled ? pointer : default;
+                                    clicked => { root.lyric-seek(l.ms); }
+                                }
                             }
                         }
                         Text {
@@ -2910,61 +2985,53 @@ export component AppWindow inherits Window {
                     Rectangle { vertical-stretch: 1; }
                 }
             }
+            Tab {
+                title: "About";
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 14px;
+                        Image { width: 72px; height: 72px; source: @image-url("../assets/orpheus-256.png"); }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            Text { text: "Orpheus"; color: Theme.text; font-size: 22px; font-weight: 700; }
+                            Text { text: "Version " + root.app-version + " \u{00B7} audiophile music player for Linux"; color: Theme.text-dim; }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    Text {
+                        text: root.app-notice;
+                        color: Theme.text;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "Orpheus is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. The full licence is in the LICENSE file that comes with Orpheus.";
+                        color: Theme.text-dim;
+                        font-size: 11.5px;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "Built with Slint (used under the GNU GPLv3), Symphonia, lofty, SQLite, zbus and many other open-source libraries; their licences are listed in THIRD-PARTY-LICENSES.md.";
+                        color: Theme.text-faint;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        AboutSlint { width: 200px; height: 130px; }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                }
+            }
         }
         HorizontalLayout {
             alignment: end;
             spacing: 8px;
             GoldButton { text: "Cancel"; clicked => { root.show-settings = false; } }
             GoldButton { text: "Apply"; primary: true; clicked => { root.apply-settings(); } }
-        }
-    }
-
-    if root.show-mood: Overlay {
-        title: "Mood & genre mix";
-        panel-width: 600px;
-        panel-height: 520px;
-        close => { root.show-mood = false; }
-        Text {
-            text: "Pick a mood, a genre, or both. Orpheus scores your library on genre, mood and BPM tags, loudness, ratings and freshness, and spreads artists out.";
-            color: Theme.text-dim;
-            font-size: 12px;
-            wrap: word-wrap;
-        }
-        SectionLabel { text: "MOOD"; }
-        Rectangle {
-            height: 3 * 38px;
-            for m[i] in root.moods: Chip {
-                x: Math.mod(i, 3) * (parent.width / 3);
-                y: Math.floor(i / 3) * 38px;
-                width: parent.width / 3 - 8px;
-                text: m.name;
-                icon: Icons.sparkle;
-                active: root.mood-choice == m.name;
-                clicked => { root.mood-choice = root.mood-choice == m.name ? "" : m.name; }
-            }
-        }
-        SectionLabel { text: "GENRE"; }
-        ComboBox {
-            model: root.genres;
-            current-index <=> root.genre-choice;
-        }
-        HorizontalLayout {
-            spacing: 10px;
-            Text { text: "Length (minutes)"; color: Theme.text-dim; vertical-alignment: center; }
-            SpinBox { width: 120px; minimum: 10; maximum: 600; value <=> root.mood-minutes; }
-            Rectangle { horizontal-stretch: 1; }
-        }
-        HorizontalLayout {
-            spacing: 16px;
-            GoldCheck { text: "Favour highly rated & loved"; checked <=> root.mood-favour-rated; }
-            GoldCheck { text: "Avoid recently played"; checked <=> root.mood-fresh; }
-        }
-        Rectangle { vertical-stretch: 1; }
-        HorizontalLayout {
-            alignment: end;
-            spacing: 8px;
-            GoldButton { text: "Play now"; clicked => { root.generate-mood(false); } }
-            GoldButton { text: "Create playlist"; primary: true; clicked => { root.generate-mood(true); } }
         }
     }
 
