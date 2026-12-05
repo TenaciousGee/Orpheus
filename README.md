@@ -6,7 +6,7 @@ playlists, auto-playlists and a queue; detachable visualisations; synced lyrics;
 artwork download; one library across local folders, Plex and other DLNA media servers, and SMB
 network shares; and streaming to Sonos and other UPnP/DLNA players.
 
-![Orpheus' playing a FLAC with lyrics and visualisations](docs/orpheus.png)
+![Orpheus playing a FLAC with lyrics and visualisations](docs/orpheus.png)
 
 ## Installing
 
@@ -172,7 +172,7 @@ too; either way ratings, play counts and playlists are kept for when it returns.
 
 ## Themes
 
-![Themes](docs/themes.png)
+![Themes](docs/theme_selector.png)
 
 ![Orpheus with Mcintosh theme](docs/orpheus_mcintosh.png)
 
