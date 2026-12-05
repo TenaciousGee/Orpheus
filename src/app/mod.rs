@@ -20,6 +20,7 @@ mod quick;
 mod remote;
 mod rooms;
 mod sound;
+mod sources;
 mod tags;
 mod tree;
 
@@ -60,6 +61,15 @@ enum Bg {
     Progress(String, f32),
     Done(String),
     SystemDark(bool),
+    /// Media servers found on the network.
+    MediaServers(Vec<crate::online::dlna::MediaServerInfo>),
+    /// A server added by address.
+    ServerProbed(Result<crate::online::dlna::MediaServerInfo, String>),
+    /// A share checked before adding it: (source, password) or why not.
+    ShareChecked(Result<(crate::config::NetSource, String, usize), String>),
+    /// After a sync: a source's root, its song count or problem, and (for
+    /// media servers) where it was found.
+    SourceStatus(String, Result<usize, String>, Option<String>),
 }
 
 enum RemoteCmd {
@@ -174,6 +184,12 @@ pub struct App {
     scan_quiet: bool,
     scan_before: u64,
     scan_missing_before: u64,
+    /// Settings > Network: servers seen on the network, and each source's state.
+    media_servers: Vec<crate::online::dlna::MediaServerInfo>,
+    source_status: HashMap<String, Result<usize, String>>,
+    net_searched: Option<Instant>,
+    /// A source was added while a scan was running: scan again after it.
+    sync_again: bool,
     last_scan: Instant,
     pl_icons: HashMap<i64, (String, slint::Image)>,
     pl_icons_pending: HashMap<i64, String>,
@@ -294,6 +310,10 @@ impl App {
             scan_quiet: false,
             scan_before: 0,
             scan_missing_before: 0,
+            media_servers: Vec::new(),
+            source_status: HashMap::new(),
+            net_searched: None,
+            sync_again: false,
             last_scan: Instant::now(),
             pl_icons: HashMap::new(),
             pl_icons_pending: HashMap::new(),
@@ -328,6 +348,7 @@ impl App {
             a.ui.set_app_notice(crate::NOTICE.into());
             a.load_plugin_descriptions();
             a.apply_dsp();
+            a.init_sources();
             a.apply_layout_to_ui();
             a.push_transport_flags();
             a.ui.set_volume(a.settings.volume);
@@ -567,6 +588,11 @@ impl App {
 
         // Settings
         on!(on_open_settings, |a, tab: i32| a.open_settings(tab));
+        on!(on_net_action, |a, act: SharedString, root: SharedString| a.net_action(&act, &root));
+        on!(on_net_label, |a, root: SharedString, label: SharedString| a.net_label(&root, &label));
+        on!(on_net_add_address, |a, addr: SharedString| a.net_add_address(&addr));
+        on!(on_share_connect, |a| a.share_connect());
+        on!(on_badges_changed, |a| a.badges_changed());
         on!(on_apply_settings, |a| a.apply_settings());
         on!(on_add_root, |a| {
             if let Some(dir) = rfd::FileDialog::new().set_title("Add music folder").pick_folder() {
@@ -913,7 +939,12 @@ impl App {
             Bg::ScanProgress(d, t, cur) => {
                 self.ui.set_busy(true);
                 self.ui.set_busy_progress(if t > 0 { d as f32 / t as f32 } else { 0.0 });
-                self.ui.set_status_text(ss(format!("Scanning {d}/{t}  {}", cur.rsplit('/').next().unwrap_or(""))));
+                // Without a total it's a network source reporting in its own words.
+                self.ui.set_status_text(ss(if t == 0 {
+                    cur
+                } else {
+                    format!("Scanning {d}/{t}  {}", cur.rsplit('/').next().unwrap_or(""))
+                }));
             }
             Bg::ScanDone(r) => {
                 self.busy = false;
@@ -948,12 +979,25 @@ impl App {
                 self.refresh_playlist_tree();
                 self.refresh_main();
                 self.refresh_library_text();
+                // "Adding…" / "Connected…" have done their job: the rows say how it went.
+                let ns = self.ui.get_net_status();
+                if ns.starts_with("Adding ") || ns.starts_with("Connected to ") {
+                    self.ui.set_net_status(ss(""));
+                }
+                self.push_net();
+                if std::mem::take(&mut self.sync_again) {
+                    self.start_scan();
+                }
             }
             Bg::Waveform(id, wf) => {
                 self.wave = Some((id, wf));
                 self.render_waveform();
             }
             Bg::SystemDark(d) => self.on_system_dark(d),
+            Bg::MediaServers(v) => self.on_media_servers(v),
+            Bg::ServerProbed(r) => self.on_server_probed(r),
+            Bg::ShareChecked(r) => self.on_share_checked(r),
+            Bg::SourceStatus(root, r, loc) => self.on_source_status(root, r, loc),
             Bg::Art(id, img) => {
                 if self.now.as_ref().map(|t| t.id) == Some(id) {
                     self.publish_mpris_art(id, img.clone());
@@ -1481,7 +1525,7 @@ impl App {
 
     /// Background rescan at start-up and on a timer: only speaks up if something changed.
     fn rescan_quietly(&mut self) {
-        if self.busy || self.settings.library_roots.is_empty() {
+        if self.busy || (self.settings.library_roots.is_empty() && self.settings.network_sources.is_empty()) {
             return;
         }
         self.scan_quiet = true;
@@ -1497,17 +1541,71 @@ impl App {
         self.scan_missing_before = self.lib.missing_count();
         self.busy = true;
         self.ui.set_busy(!self.scan_quiet);
-        let roots = self.settings.library_roots.clone();
+        // Folders and SMB shares are scanned alike; media servers are read after.
+        let mut roots = self.settings.library_roots.clone();
+        let shares: Vec<String> = self.settings.network_sources.iter().filter(|s| s.is_share()).map(|s| s.root.clone()).collect();
+        roots.extend(shares.iter().map(PathBuf::from));
+        let servers: Vec<(String, String, String)> = self
+            .settings
+            .network_sources
+            .iter()
+            .filter(|s| !s.is_share())
+            .map(|s| (s.root.clone(), s.location.clone(), s.label.clone()))
+            .collect();
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             let r = Library::open_default().and_then(|mut lib| {
+                // A share that can't be opened is reported (its songs hide until it's back).
+                let mut reachable = Vec::new();
+                for s in &shares {
+                    match crate::vfs::list_dir(std::path::Path::new(s)) {
+                        Ok(_) => reachable.push(s.clone()),
+                        Err(e) => {
+                            let _ = tx.send(Bg::SourceStatus(s.clone(), Err(e.to_string()), None));
+                        }
+                    }
+                }
                 let mut last = Instant::now();
-                crate::library::scan::scan(&mut lib, &roots, |p| {
+                let mut added = crate::library::scan::scan(&mut lib, &roots, |p| {
                     if last.elapsed() > Duration::from_millis(120) || p.done == p.total {
                         last = Instant::now();
                         let _ = tx.send(Bg::ScanProgress(p.done, p.total, p.current));
                     }
-                })
+                })?;
+                for s in reachable {
+                    let _ = tx.send(Bg::SourceStatus(s.clone(), Ok(lib.count_in_root(&s) as usize), None));
+                }
+                for (root, location, label) in servers {
+                    let _ = tx.send(Bg::ScanProgress(0, 0, format!("Looking for {label}")));
+                    let udn = root.trim_start_matches("dlna://").to_string();
+                    let Some(server) = crate::online::dlna::locate(&udn, &location) else {
+                        crate::online::dlna::mark_offline(&lib, &root);
+                        let _ =
+                            tx.send(Bg::SourceStatus(root, Err("Can't be reached: is it switched on, with DLNA enabled?".into()), None));
+                        continue;
+                    };
+                    let before = lib.count_in_root(&root);
+                    let r = crate::online::dlna::sync(&mut lib, &server, &mut |n| {
+                        if last.elapsed() > Duration::from_millis(200) {
+                            last = Instant::now();
+                            let _ = tx.send(Bg::ScanProgress(n, 0, format!("Reading {label}: {n} songs")));
+                        }
+                    });
+                    match r {
+                        Ok(n) => {
+                            added += lib.count_in_root(&root).saturating_sub(before) as usize;
+                            let _ = tx.send(Bg::SourceStatus(root, Ok(n), Some(server.location.clone())));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Bg::SourceStatus(
+                                root,
+                                Err(format!("Couldn't read its music: {e:#}")),
+                                Some(server.location.clone()),
+                            ));
+                        }
+                    }
+                }
+                Ok(added)
             });
             let _ = tx.send(Bg::ScanDone(r.map_err(|e| format!("{e:#}"))));
         });
@@ -1516,7 +1614,12 @@ impl App {
     fn refresh_library_text(&mut self) {
         let n = self.lib.count();
         let roots = self.settings.library_roots.len();
-        self.ui.set_library_text(ss(format!("{n} tracks \u{00B7} {roots} folder{}", if roots == 1 { "" } else { "s" })));
+        let net = self.settings.network_sources.len();
+        let mut text = format!("{n} tracks \u{00B7} {roots} folder{}", if roots == 1 { "" } else { "s" });
+        if net > 0 {
+            text.push_str(&format!(" \u{00B7} {net} network source{}", if net == 1 { "" } else { "s" }));
+        }
+        self.ui.set_library_text(ss(text));
     }
 
     // ------------------------------------------------------------------

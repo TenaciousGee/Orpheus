@@ -7,6 +7,7 @@
 use super::Library;
 use crate::cue;
 use crate::model::{Track, AUDIO_EXTENSIONS};
+use crate::vfs;
 use anyhow::Result;
 use lofty::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -35,15 +36,35 @@ fn ext_of(p: &Path) -> String {
 /// Scan all roots. Unchanged files (same mtime) are skipped. Tracks that have
 /// disappeared are hidden (`present = 0`) rather than deleted so that ratings
 /// and play counts survive an unmounted drive.
+///
+/// Roots can be local folders or SMB shares (`smb://server/share/folder`). A
+/// share that can't be reached hides its songs until it's back, just like an
+/// unplugged drive.
 pub fn scan(lib: &mut Library, roots: &[PathBuf], mut progress: impl FnMut(Progress)) -> Result<usize> {
     let mut audio = Vec::new();
     let mut cues = Vec::new();
+    // Modification times from the listing (SMB), saving a round trip per file.
+    let mut listed_mtime: HashMap<PathBuf, i64> = HashMap::new();
     for root in roots {
-        for e in WalkDir::new(root).follow_links(true).into_iter().filter_map(|e| e.ok()) {
-            if !e.file_type().is_file() {
-                continue;
+        let mut files: Vec<PathBuf> = Vec::new();
+        if vfs::kind(root) == vfs::Kind::Smb {
+            progress(Progress { done: 0, total: 0, current: format!("Reading {}", root.display()) });
+            let mut v = Vec::new();
+            if let Err(e) = vfs::walk_smb(root, &mut v) {
+                log::warn!("{}: {e}", root.display());
             }
-            let p = e.path().to_path_buf();
+            for (p, mt) in v {
+                listed_mtime.insert(p.clone(), mt);
+                files.push(p);
+            }
+        } else {
+            for e in WalkDir::new(root).follow_links(true).into_iter().filter_map(|e| e.ok()) {
+                if e.file_type().is_file() {
+                    files.push(e.path().to_path_buf());
+                }
+            }
+        }
+        for p in files {
             let ext = ext_of(&p);
             if ext == "cue" {
                 cues.push((root.clone(), p));
@@ -52,6 +73,7 @@ pub fn scan(lib: &mut Library, roots: &[PathBuf], mut progress: impl FnMut(Progr
             }
         }
     }
+    let mtime_of = |p: &Path| listed_mtime.get(p).copied().unwrap_or_else(|| mtime(p));
 
     // Known mtimes, to skip unchanged files.
     let mut known: HashMap<String, i64> = HashMap::new();
@@ -76,7 +98,7 @@ pub fn scan(lib: &mut Library, roots: &[PathBuf], mut progress: impl FnMut(Progr
     for (root, cue_path) in &cues {
         done += 1;
         progress(Progress { done, total, current: cue_path.display().to_string() });
-        let Ok(bytes) = std::fs::read(cue_path) else { continue };
+        let Ok(bytes) = vfs::read(cue_path) else { continue };
         let sheet = cue::parse(&cue::decode_text(&bytes));
         let dir = cue_path.parent().unwrap_or(Path::new("/"));
         let resolved = cue::resolve(&sheet, dir, None);
@@ -85,12 +107,17 @@ pub fn scan(lib: &mut Library, roots: &[PathBuf], mut progress: impl FnMut(Progr
         }
         let mut file_cache: HashMap<PathBuf, Option<Track>> = HashMap::new();
         for rt in &resolved {
-            if !rt.audio_path.exists() {
+            let present =
+                if vfs::is_remote(&rt.audio_path) { seen.contains(&*rt.audio_path.to_string_lossy()) } else { rt.audio_path.exists() };
+            if !present {
                 log::warn!("{}: referenced file missing: {}", cue_path.display(), rt.audio_path.display());
                 continue;
             }
             covered.insert(rt.audio_path.clone());
-            let base = file_cache.entry(rt.audio_path.clone()).or_insert_with(|| read_file(&rt.audio_path, root).ok()).clone();
+            let base = file_cache
+                .entry(rt.audio_path.clone())
+                .or_insert_with(|| read_file_at(&rt.audio_path, root, mtime_of(&rt.audio_path)).ok().map(|x| x.0))
+                .clone();
             let Some(base) = base else { continue };
             let t = cue_track(&base, &sheet, rt, Some(cue_path));
             lib.upsert(&t)?;
@@ -108,14 +135,17 @@ pub fn scan(lib: &mut Library, roots: &[PathBuf], mut progress: impl FnMut(Progr
             continue;
         }
         let key = path.to_string_lossy().into_owned();
-        let mt = mtime(path);
+        let mt = mtime_of(path);
         if known.get(&key) == Some(&mt) {
             tx.execute("UPDATE tracks SET present=1 WHERE path=?1", [&key])?;
             continue;
         }
-        match read_file(path, root) {
-            Ok(base) => {
-                let embedded = embedded_cues(path, &base);
+        if vfs::is_remote(path) {
+            progress(Progress { done, total, current: path.display().to_string() });
+        }
+        match read_file_at(path, root, mt) {
+            Ok((base, sheet)) => {
+                let embedded = embedded_cues(path, &base, sheet);
                 if embedded.is_empty() {
                     super::upsert_conn(&tx, &base)?;
                     added += 1;
@@ -148,7 +178,14 @@ pub fn scan(lib: &mut Library, roots: &[PathBuf], mut progress: impl FnMut(Progr
 
 /// Read tags and stream properties for a single file.
 pub fn read_file(path: &Path, root: &Path) -> Result<Track> {
-    let tagged = lofty::read_from_path(path)?;
+    read_file_at(path, root, mtime(path)).map(|x| x.0)
+}
+
+/// Tags, stream properties and any embedded CUESHEET tag, from one read of
+/// the file (which matters over a network).
+fn read_file_at(path: &Path, root: &Path, mtime: i64) -> Result<(Track, Option<String>)> {
+    let tagged = vfs::read_tags(path)?;
+    let sheet = cuesheet_in(&tagged);
     let props = tagged.properties();
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
     let get = |k: ItemKey| tag.and_then(|t| t.get_string(&k)).map(|s| s.trim().to_string()).unwrap_or_default();
@@ -176,7 +213,7 @@ pub fn read_file(path: &Path, root: &Path) -> Result<Track> {
     }
     .to_string();
     let rg = |k: ItemKey| crate::audio::replaygain::parse_gain(&get(k));
-    Ok(Track {
+    let t = Track {
         path: path.to_path_buf(),
         title: get(ItemKey::TrackTitle),
         artist: get(ItemKey::TrackArtist),
@@ -198,10 +235,11 @@ pub fn read_file(path: &Path, root: &Path) -> Result<Track> {
         rg_track_peak: rg(ItemKey::ReplayGainTrackPeak),
         rg_album_gain: rg(ItemKey::ReplayGainAlbumGain),
         rg_album_peak: rg(ItemKey::ReplayGainAlbumPeak),
-        mtime: mtime(path),
+        mtime,
         root: root.to_string_lossy().into_owned(),
         ..Default::default()
-    })
+    };
+    Ok((t, sheet))
 }
 
 fn cue_track(base: &Track, sheet: &cue::CueSheet, rt: &cue::ResolvedCueTrack, cue_path: Option<&Path>) -> Track {
@@ -230,15 +268,16 @@ fn cue_track(base: &Track, sheet: &cue::CueSheet, rt: &cue::ResolvedCueTrack, cu
 
 /// Embedded cue sheets: a `CUESHEET` text tag (Vorbis comment / APEv2), or a
 /// native FLAC CUESHEET metadata block exposed by Symphonia.
-fn embedded_cues(path: &Path, base: &Track) -> Vec<Track> {
-    if let Some(text) = cuesheet_tag(path) {
+fn embedded_cues(path: &Path, base: &Track, sheet_tag: Option<String>) -> Vec<Track> {
+    if let Some(text) = sheet_tag {
         let sheet = cue::parse(&text);
         let resolved = cue::resolve(&sheet, path.parent().unwrap_or(Path::new("/")), Some(path));
         if resolved.len() > 1 {
             return resolved.iter().map(|rt| cue_track(base, &sheet, rt, None)).collect();
         }
     }
-    if ext_of(path) == "flac" {
+    // (Native FLAC cue blocks need a second pass over the file: local only.)
+    if ext_of(path) == "flac" && !vfs::is_remote(path) {
         if let Ok((format, _)) = crate::audio::decoder::open_format(path) {
             let rate = base.sample_rate.max(1) as u64;
             let mut points: Vec<(u32, u64)> = format.cues().iter().map(|c| (c.index, c.start_ts)).collect();
@@ -269,8 +308,7 @@ fn embedded_cues(path: &Path, base: &Track) -> Vec<Track> {
     Vec::new()
 }
 
-fn cuesheet_tag(path: &Path) -> Option<String> {
-    let tagged = lofty::read_from_path(path).ok()?;
+fn cuesheet_in(tagged: &lofty::file::TaggedFile) -> Option<String> {
     for tag in tagged.tags() {
         for item in tag.items() {
             if let ItemKey::Unknown(k) = item.key() {
@@ -287,8 +325,8 @@ fn cuesheet_tag(path: &Path) -> Option<String> {
 
 /// Add a single file (e.g. from an imported playlist) outside the normal roots.
 pub fn add_single(lib: &Library, path: &Path) -> Result<Vec<i64>> {
-    let base = read_file(path, path.parent().unwrap_or(Path::new("/")))?;
-    let emb = embedded_cues(path, &base);
+    let (base, sheet) = read_file_at(path, path.parent().unwrap_or(Path::new("/")), mtime(path))?;
+    let emb = embedded_cues(path, &base, sheet);
     if emb.is_empty() {
         Ok(vec![lib.upsert(&base)?])
     } else {

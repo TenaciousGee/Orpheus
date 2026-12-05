@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 The Orpheus contributors
 # Orpheus installer
 #
 # Installs everything Orpheus needs, builds it and adds it to your desktop:
@@ -133,6 +135,7 @@ DESKTOP="$PREFIX/share/applications/$APP_ID.desktop"
 OLD_DESKTOP="$PREFIX/share/applications/$APP.desktop"
 ICON_DIR="$PREFIX/share/icons/hicolor"
 METAINFO="$PREFIX/share/metainfo/org.orpheus.Orpheus.metainfo.xml"
+LICENCE_DIR="$PREFIX/share/licenses/$APP"
 
 refresh_desktop_caches() {
     if command -v update-desktop-database >/dev/null 2>&1; then
@@ -148,6 +151,7 @@ if [[ $UNINSTALL -eq 1 ]]; then
     for f in "$BIN" "$DESKTOP" "$OLD_DESKTOP" "$METAINFO" "$ICON_DIR"/*/apps/"$APP".png "$ICON_DIR"/*/apps/"$APP_ID".png; do
         if [[ -e "$f" ]]; then in_prefix rm -f "$f"; ok "removed $f"; fi
     done
+    if [[ -d "$LICENCE_DIR" ]]; then in_prefix rm -rf "$LICENCE_DIR"; ok "removed $LICENCE_DIR"; fi
     refresh_desktop_caches
     if [[ $PURGE -eq 1 ]]; then
         for d in "${XDG_CONFIG_HOME:-$HOME/.config}/orpheus" "${XDG_DATA_HOME:-$HOME/.local/share}/orpheus" "${XDG_CACHE_HOME:-$HOME/.cache}/orpheus"; do
@@ -209,6 +213,8 @@ case "$PM" in
         [[ $WITH_FFMPEG -eq 1 ]] && OPTIONAL_PKGS+=(ffmpeg)
         # A starter set of LADSPA effects for Settings > Sound.
         OPTIONAL_PKGS+=(swh-plugins)
+        # Network shares (SMB) in the library.
+        OPTIONAL_PKGS+=("libsmbclient0|libsmbclient")
         [[ $SOUND_SERVER == pipewire ]] && OPTIONAL_PKGS+=(pipewire-alsa "pipewire-bin|pipewire")
         [[ $SOUND_SERVER == pulseaudio ]] && OPTIONAL_PKGS+=(libasound2-plugins)
         [[ $SOUND_SERVER != none ]] && OPTIONAL_PKGS+=(pulseaudio-utils)
@@ -222,7 +228,7 @@ case "$PM" in
         OPTIONAL_PKGS=(xdg-desktop-portal "xdg-desktop-portal-gtk|xdg-desktop-portal-kde")
         # Fedora ships ffmpeg-free; full ffmpeg comes from RPM Fusion if enabled.
         [[ $WITH_FFMPEG -eq 1 ]] && OPTIONAL_PKGS+=("ffmpeg|ffmpeg-free")
-        OPTIONAL_PKGS+=(ladspa-swh-plugins)
+        OPTIONAL_PKGS+=(ladspa-swh-plugins libsmbclient)
         [[ $SOUND_SERVER == pipewire ]] && OPTIONAL_PKGS+=(pipewire-alsa pipewire-utils)
         [[ $SOUND_SERVER == pulseaudio ]] && OPTIONAL_PKGS+=(alsa-plugins-pulseaudio)
         [[ $SOUND_SERVER != none ]] && OPTIONAL_PKGS+=(pulseaudio-utils)
@@ -236,7 +242,7 @@ case "$PM" in
         OPTIONAL_PKGS=(xdg-desktop-portal "xdg-desktop-portal-gtk|xdg-desktop-portal-kde")
         # openSUSE's own ffmpeg lacks some codecs; Packman's full build replaces it if configured.
         [[ $WITH_FFMPEG -eq 1 ]] && OPTIONAL_PKGS+=("ffmpeg-7|ffmpeg-6|ffmpeg-5|ffmpeg-4")
-        OPTIONAL_PKGS+=(ladspa-swh-plugins)
+        OPTIONAL_PKGS+=(ladspa-swh-plugins libsmbclient0)
         [[ $SOUND_SERVER == pipewire ]] && OPTIONAL_PKGS+=(pipewire-alsa pipewire-tools)
         [[ $SOUND_SERVER == pulseaudio ]] && OPTIONAL_PKGS+=(alsa-plugins-pulse)
         [[ $SOUND_SERVER != none ]] && OPTIONAL_PKGS+=(pulseaudio-utils)
@@ -248,7 +254,7 @@ case "$PM" in
         RUNTIME_PKGS=(libxkbcommon-x11 desktop-file-utils)
         OPTIONAL_PKGS=(xdg-desktop-portal "xdg-desktop-portal-gtk|xdg-desktop-portal-kde")
         [[ $WITH_FFMPEG -eq 1 ]] && OPTIONAL_PKGS+=(ffmpeg)
-        OPTIONAL_PKGS+=(swh-plugins)
+        OPTIONAL_PKGS+=(swh-plugins smbclient)
         [[ $SOUND_SERVER == pipewire ]] && OPTIONAL_PKGS+=(pipewire-alsa)
         [[ $SOUND_SERVER == pulseaudio ]] && OPTIONAL_PKGS+=(pulseaudio-alsa)
         [[ $SOUND_SERVER != none ]] && OPTIONAL_PKGS+=(libpulse)
@@ -336,7 +342,7 @@ elif [[ -z "$PM" ]]; then
     info "  a C compiler and make, pkg-config, curl, git"
     info "  development files for: ALSA, fontconfig, freetype, libxkbcommon, Wayland,"
     info "  X11 (libX11, libXcursor, libXi, libXrandr), OpenGL/EGL (Mesa), D-Bus"
-    info "  optional: ffmpeg, xdg-desktop-portal (+ a backend), your sound server's ALSA plugin, LADSPA plugins"
+    info "  optional: ffmpeg, xdg-desktop-portal (+ a backend), your sound server's ALSA plugin, LADSPA plugins, libsmbclient (network shares)"
     confirm "Continue anyway?" || exit 1
 else
     info "Refreshing package lists..."
@@ -465,6 +471,8 @@ ok "icons"
 
 if [[ -f packaging/org.orpheus.Orpheus.metainfo.xml ]]; then
     in_prefix install -Dm644 packaging/org.orpheus.Orpheus.metainfo.xml "$METAINFO"
+    in_prefix install -Dm644 LICENSE "$LICENCE_DIR/LICENSE"
+    in_prefix install -Dm644 THIRD-PARTY-LICENSES.md "$LICENCE_DIR/THIRD-PARTY-LICENSES.md"
 fi
 refresh_desktop_caches
 

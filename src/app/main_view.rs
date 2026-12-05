@@ -163,6 +163,7 @@ impl App {
             selected: self.selection.contains(&i),
             cue: t.cue_index.is_some(),
             missing: t.missing,
+            badge: ss(if self.settings.badges_queue { crate::library::sources::badge(&t.root).unwrap_or_default() } else { String::new() }),
         }
     }
 
@@ -541,7 +542,8 @@ impl App {
 
     pub(super) fn play_id(&mut self, id: TrackId) {
         let Some(t) = self.lib.get(id) else { return };
-        if !t.path.exists() {
+        // (Network files are checked when they're opened, off this thread.)
+        if !crate::vfs::is_remote(&t.path) && !t.path.exists() {
             self.lib.mark_missing(id);
             self.status(&format!("\u{201C}{}\u{201D} can't be found; it may have been moved or deleted", t.display_title()));
             self.refresh_main();
@@ -656,7 +658,7 @@ impl App {
         let tracks = self.lib.get_many(&ids);
         let mut map: HashMap<TrackId, TrackId> = HashMap::new();
         let mut still = 0;
-        for t in tracks.iter().filter(|t| t.missing || !t.path.exists()) {
+        for t in tracks.iter().filter(|t| t.missing || (!crate::vfs::is_remote(&t.path) && !t.path.exists())) {
             if map.contains_key(&t.id) {
                 continue;
             }

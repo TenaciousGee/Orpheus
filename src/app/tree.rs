@@ -19,6 +19,9 @@ pub struct AlbumGroup {
     pub name: String,
     pub year: Option<i32>,
     pub tracks: Vec<Track>,
+    /// Network source root ("dlna://…", "smb://…"); empty for local music.
+    /// The same album held locally and on a server shows as two albums.
+    pub source: String,
 }
 
 pub struct ArtistGroup {
@@ -46,8 +49,16 @@ pub enum PlNode {
     Song(TrackId),
 }
 
-fn album_key(artist: &str, album: &str) -> String {
-    format!("{artist}\u{1}{album}")
+fn album_key(artist: &str, album: &str, source: &str) -> String {
+    format!("{artist}\u{1}{album}\u{1}{source}")
+}
+
+fn source_of(t: &Track) -> String {
+    if t.root.contains("://") {
+        t.root.clone()
+    } else {
+        String::new()
+    }
 }
 
 /// Group tracks (already sorted artist, year, album, disc, track) into a tree.
@@ -60,9 +71,10 @@ pub fn group_tracks(tracks: Vec<Track>) -> Vec<ArtistGroup> {
             out.push(ArtistGroup { name: artist, albums: Vec::new() });
         }
         let a = out.last_mut().unwrap();
-        match a.albums.iter_mut().find(|al| al.name == album) {
+        let source = source_of(&t);
+        match a.albums.iter_mut().find(|al| al.name == album && al.source == source) {
             Some(al) => al.tracks.push(t),
-            None => a.albums.push(AlbumGroup { name: album, year: t.year, tracks: vec![t] }),
+            None => a.albums.push(AlbumGroup { name: album, year: t.year, tracks: vec![t], source }),
         }
     }
     // Artists can be split when sorted by year/album first; merge duplicates.
@@ -75,7 +87,8 @@ pub fn group_tracks(tracks: Vec<Track>) -> Vec<ArtistGroup> {
     }
     merged.sort_by_key(|a| a.name.to_lowercase());
     for a in &mut merged {
-        a.albums.sort_by(|x, y| (x.year, x.name.to_lowercase()).cmp(&(y.year, y.name.to_lowercase())));
+        // Same album in two places: the local copy first.
+        a.albums.sort_by(|x, y| (x.year, x.name.to_lowercase(), &x.source).cmp(&(y.year, y.name.to_lowercase(), &y.source)));
     }
     merged
 }
@@ -101,7 +114,7 @@ impl App {
                 self.lib_expanded.insert(a.name.clone());
                 if a.albums.len() <= 3 {
                     for al in &a.albums {
-                        self.lib_expanded.insert(album_key(&a.name, &al.name));
+                        self.lib_expanded.insert(album_key(&a.name, &al.name, &al.source));
                     }
                 }
             }
@@ -132,7 +145,7 @@ impl App {
                 continue;
             }
             for (bi, al) in a.albums.iter().enumerate() {
-                let aopen = self.lib_expanded.contains(&album_key(&a.name, &al.name));
+                let aopen = self.lib_expanded.contains(&album_key(&a.name, &al.name, &al.source));
                 nodes.push(LibNode::Album(ai, bi));
                 rows.push(TreeRow {
                     label: ss(match al.year {
@@ -144,6 +157,11 @@ impl App {
                     expandable: true,
                     expanded: aopen,
                     kind: ss("album"),
+                    badge: ss(if al.source.is_empty() || !self.settings.badges_library {
+                        String::new()
+                    } else {
+                        crate::library::sources::badge(&al.source).unwrap_or_default()
+                    }),
                     selected: false,
                     droppable: false,
                     ..Default::default()
@@ -351,7 +369,9 @@ impl App {
         if pane == "lib" {
             let key = match self.lib_nodes.get(i) {
                 Some(LibNode::Artist(a)) => self.lib_groups[*a].name.clone(),
-                Some(LibNode::Album(a, b)) => album_key(&self.lib_groups[*a].name, &self.lib_groups[*a].albums[*b].name),
+                Some(LibNode::Album(a, b)) => {
+                    album_key(&self.lib_groups[*a].name, &self.lib_groups[*a].albums[*b].name, &self.lib_groups[*a].albums[*b].source)
+                }
                 _ => return,
             };
             if !self.lib_expanded.remove(&key) {

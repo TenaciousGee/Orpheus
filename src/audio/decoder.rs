@@ -9,7 +9,6 @@
 //! enabling `enable_gapless`, which makes the codecs trim priming samples.
 
 use anyhow::{anyhow, Context, Result};
-use std::fs::File;
 use std::path::Path;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
@@ -50,7 +49,7 @@ pub struct SymDecoder {
 }
 
 pub fn open_format(path: &Path) -> Result<(Box<dyn FormatReader>, Hint)> {
-    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let file = crate::vfs::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -295,7 +294,7 @@ impl FfDecoder {
     pub fn open(path: &Path, start_ms: u64, end_ms: Option<u64>) -> Result<FfDecoder> {
         let out = std::process::Command::new("ffprobe")
             .args(["-v", "error", "-select_streams", "a:0", "-show_streams", "-show_format", "-of", "json"])
-            .arg(path)
+            .arg(crate::vfs::ffmpeg_input(path))
             .output()
             .context("ffprobe not found: install FFmpeg to play Opus, WavPack and APE files")?;
         let p: ProbeOut = serde_json::from_slice(&out.stdout).context("parsing ffprobe output")?;
@@ -326,7 +325,7 @@ impl FfDecoder {
         if let Some(e) = end_ms {
             c.args(["-to", &format!("{:.6}", range_ms_to_secs(e))]);
         }
-        c.arg("-i").arg(path).args(["-map", "0:a:0", "-f", "s32le", "-acodec", "pcm_s32le", "-"]);
+        c.arg("-i").arg(crate::vfs::ffmpeg_input(path)).args(["-map", "0:a:0", "-f", "s32le", "-acodec", "pcm_s32le", "-"]);
         c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
         let mut child = c.spawn().context("ffmpeg not found: install FFmpeg to play Opus, WavPack and APE files")?;
         let out = child.stdout.take().ok_or_else(|| anyhow!("no ffmpeg stdout"))?;

@@ -8,8 +8,9 @@ The full text of each licence is included with the library's source (for example
 `~/.cargo/registry/src` after a build) and at the repository linked.
 
 Orpheus can also use these separately installed programs at run time, which keep their own
-licences: FFmpeg (LGPL/GPL), LADSPA plugins such as swh-plugins (GPL), and the bundled SQLite
-engine (public domain).
+licences: FFmpeg (LGPL/GPL), LADSPA plugins such as swh-plugins (GPL), libsmbclient from Samba
+for network shares (GPL-3.0-or-later; https://www.samba.org), and the bundled SQLite engine
+(public domain).
 
 This list was generated with `cargo tree -e normal`.
 

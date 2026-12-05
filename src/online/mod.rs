@@ -2,5 +2,6 @@
 // Copyright (C) 2026 The Orpheus contributors
 
 pub mod artwork;
+pub mod dlna;
 pub mod lyrics;
 pub mod upnp;

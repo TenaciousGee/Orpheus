@@ -61,7 +61,7 @@ impl Renderer {
     }
 }
 
-fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     let open = format!("<{name}>");
     let close = format!("</{name}>");
     let s = xml.find(&open)? + open.len();
@@ -76,7 +76,7 @@ fn attr(el: &str, name: &str) -> Option<String> {
     Some(unescape(&el[s..e]))
 }
 
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
 
@@ -98,6 +98,11 @@ fn ipv4_interfaces() -> Vec<(Ipv4Addr, Ipv4Addr)> {
 }
 
 fn ssdp_search(wait: Duration) -> Vec<String> {
+    ssdp_search_for(wait, &["urn:schemas-upnp-org:device:ZonePlayer:1", "urn:schemas-upnp-org:device:MediaRenderer:1"])
+}
+
+/// Description URLs of devices answering an M-SEARCH for any of `targets`.
+pub(crate) fn ssdp_search_for(wait: Duration, targets: &[&str]) -> Vec<String> {
     use socket2::{Domain, Protocol, Socket, Type};
     let mut socks = Vec::new();
     for (ip, _) in ipv4_interfaces() {
@@ -119,7 +124,7 @@ fn ssdp_search(wait: Duration) -> Vec<String> {
     }
     let send = |socks: &[UdpSocket]| {
         for sock in socks {
-            for st in ["urn:schemas-upnp-org:device:ZonePlayer:1", "urn:schemas-upnp-org:device:MediaRenderer:1"] {
+            for st in targets {
                 let msg =
                     format!("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {st}\r\n\r\n");
                 let _ = sock.send_to(msg.as_bytes(), "239.255.255.250:1900");
@@ -161,6 +166,12 @@ fn private(ip: Ipv4Addr) -> bool {
 
 /// Probe every host on the local /24 networks for Sonos (TCP 1400).
 fn sonos_port_scan() -> Vec<String> {
+    port_scan(1400, "/xml/device_description.xml")
+}
+
+/// Description URLs (`http://host:port{path}`) for every host on the local
+/// /24 networks with `port` open.
+pub(crate) fn port_scan(port: u16, path: &'static str) -> Vec<String> {
     let mut targets = Vec::new();
     for (ip, _) in ipv4_interfaces() {
         if !private(ip) {
@@ -183,9 +194,9 @@ fn sonos_port_scan() -> Vec<String> {
         let found = found.clone();
         handles.push(std::thread::spawn(move || {
             for ip in chunk {
-                let addr = SocketAddr::new(IpAddr::V4(ip), 1400);
+                let addr = SocketAddr::new(IpAddr::V4(ip), port);
                 if TcpStream::connect_timeout(&addr, Duration::from_millis(350)).is_ok() {
-                    found.lock().push(format!("http://{ip}:1400/xml/device_description.xml"));
+                    found.lock().push(format!("http://{ip}:{port}{path}"));
                 }
             }
         }));
@@ -456,7 +467,7 @@ pub fn sonos_set_room_volume(room: &SonosRoom, v: u8) -> Result<()> {
     Ok(())
 }
 
-fn soap(url: &str, service: &str, action: &str, args: &[(&str, String)]) -> Result<String> {
+pub(crate) fn soap(url: &str, service: &str, action: &str, args: &[(&str, String)]) -> Result<String> {
     let mut body = String::new();
     for (k, v) in args {
         body.push_str(&format!("<{k}>{}</{k}>", escape(v)));
@@ -567,8 +578,9 @@ fn serve(req: tiny_http::Request, tracks: &Mutex<HashMap<TrackId, (Track, Profil
     };
     let hdr = |k: &str, v: &str| tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap();
     if native_ok(&t, profile) {
-        let mut f = std::fs::File::open(&t.path)?;
-        let len = f.metadata()?.len();
+        // Local file, SMB share or media server alike.
+        let mut f = crate::vfs::open(&t.path)?;
+        let len = f.len().ok_or_else(|| anyhow!("unknown length"))?;
         let range = parse_range(req.headers(), len);
         let mut headers = vec![hdr("Content-Type", mime(&t)), hdr("Accept-Ranges", "bytes"), hdr("transferMode.dlna.org", "Streaming")];
         if let Some((a, b)) = range {

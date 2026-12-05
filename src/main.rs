@@ -15,6 +15,7 @@ mod mpris;
 mod online;
 mod playlist;
 mod themes;
+mod vfs;
 
 /// Desktop application id: matches the installed .desktop file, so the
 /// window and media controls get the Orpheus icon.

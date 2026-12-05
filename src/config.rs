@@ -208,6 +208,12 @@ pub struct Settings {
     pub custom_themes: Vec<CustomTheme>,
     /// Layouts the user has saved, each named by its `preset` field.
     pub custom_layouts: Vec<Layout>,
+    /// Media servers and network shares in the library.
+    pub network_sources: Vec<NetSource>,
+    /// Show where network music lives: beside albums in the library pane,
+    /// and beside the album in the play queue and playlists.
+    pub badges_library: bool,
+    pub badges_queue: bool,
     /// Look for new, changed and removed files this often (minutes; 0 = only at start-up).
     pub rescan_minutes: u32,
     /// The user's own colours, by theme token (e.g. "centre-bg" = "#202024").
@@ -236,6 +242,75 @@ pub struct CustomTheme {
     pub colours: std::collections::BTreeMap<String, String>,
     /// Visualiser palette ("theme", "gold"...); empty to leave as it is.
     pub palette: String,
+}
+
+/// A library source on the network: a DLNA/UPnP media server (root
+/// `dlna://<uuid>`) or an SMB share (root `smb://server/share/folder`).
+/// Passwords are kept apart, in a file only the user can read.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct NetSource {
+    pub root: String,
+    /// Shown beside its albums, e.g. "Plex".
+    pub label: String,
+    /// Full name, e.g. "Plex Media Server: Den".
+    pub name: String,
+    /// Media servers: last known description URL.
+    pub location: String,
+    /// Shares: sign-in.
+    pub user: String,
+    pub workgroup: String,
+}
+
+impl NetSource {
+    pub fn is_share(&self) -> bool {
+        self.root.starts_with("smb://")
+    }
+}
+
+fn credentials_path() -> PathBuf {
+    dirs().config_dir().join("credentials.toml")
+}
+
+/// The saved password for a network share.
+pub fn password(root: &str) -> String {
+    std::fs::read_to_string(credentials_path())
+        .ok()
+        .and_then(|t| toml::from_str::<std::collections::BTreeMap<String, String>>(&t).ok())
+        .and_then(|m| m.get(root).cloned())
+        .unwrap_or_default()
+}
+
+/// Save (or, with an empty password, forget) a share's password. The file is
+/// readable by the user only.
+pub fn set_password(root: &str, pw: &str) {
+    let p = credentials_path();
+    let mut m: std::collections::BTreeMap<String, String> =
+        std::fs::read_to_string(&p).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default();
+    if pw.is_empty() {
+        m.remove(root);
+    } else {
+        m.insert(root.to_string(), pw.to_string());
+    }
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let text = toml::to_string(&m).unwrap_or_default();
+    let r = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&p)
+        .and_then(|mut f| f.write_all(text.as_bytes()));
+    if let Err(e) = r {
+        log::warn!("saving share password: {e}");
+    }
+    // Tighten a file created before this existed.
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
 }
 
 /// One output selector button: a local device on a route, or a network player.
@@ -290,6 +365,9 @@ impl Default for Settings {
             rescan_minutes: 15,
             custom_themes: Vec::new(),
             custom_layouts: Vec::new(),
+            network_sources: Vec::new(),
+            badges_library: true,
+            badges_queue: true,
             dsp: Default::default(),
             local_volume: 0.7,
         }

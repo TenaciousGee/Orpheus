@@ -3,9 +3,10 @@
 An audiophile music player for Linux, written in Rust with a [Slint](https://slint.dev) interface.
 Gapless, bit-perfect playback; CUE sheets; ReplayGain 2.0; a library with a proper query language;
 playlists, auto-playlists and a queue; detachable visualisations; synced lyrics;
-artwork download; and streaming to Sonos and other UPnP/DLNA players.
+artwork download; one library across local folders, Plex and other DLNA media servers, and SMB
+network shares; and streaming to Sonos and other UPnP/DLNA players.
 
-![Orpheus playing a 24/96 FLAC with lyrics and visualisations](docs/screenshot.png)
+![Orpheus' playing a FLAC with lyrics and visualisations](docs/orpheus.png)
 
 ## Installing
 
@@ -61,6 +62,7 @@ skipped if it is missing).
 | Output configuration | Choose the path (Direct to hardware, PipeWire, PulseAudio or system default) and then the actual device on it (e.g. your USB DAC), independently of the desktop's default output. Native ALSA output with S16/S24/S24_3/S32/float negotiation, resampling fallback, buffer size, TPDF dither; switching device mid-track resumes at the same position |
 | Search & filtering | Multiple library folders; query language across tags, stats, formats, dates and playlist membership (below) |
 | Library upkeep | Folders are checked for new, changed and removed music at every start-up and every 15 minutes (adjustable). Removed songs disappear from the library; in playlists they stay, struck through and marked with a red cross, with a Rebuild from library button that finds songs that were moved or renamed (matching title, artist, album, length and file name) and carries over their ratings and play counts |
+| Network library | Music on Plex, Jellyfin, Emby, MiniDLNA, Synology and other DLNA/UPnP media servers, and on SMB shares (a NAS or another computer), joins the same library as your folders. Albums that aren't stored on this computer carry a small badge naming where they live ("Plex", "NAS"…), in the library pane and beside the album in the play queue and playlists; you can rename the badges, and switch them off for either place in Settings > Network. Local music has none. The same album held locally and on a server appears twice, once with the badge. Everything works as for local files: gapless playback, seeking, waveforms, visualisers, artwork, ReplayGain, playlists, and streaming on to Sonos. See [Media servers and network shares](#media-servers-and-network-shares) |
 | Playlists | Static playlists (open as tabs beside the queue; drag to reorder, drop to add), live auto-playlists, "save queue as playlist". Each playlist shows a mosaic of its main albums' covers (up to four slices, biggest share first) |
 | M3U / M3U8 | Import and export (relative paths, `file://` URLs, Latin-1 fallback; CUE tracks round-trip) |
 | Ratings, plays, loved | Stars and hearts in the list and Now Playing; play counted at 50% or 4 minutes; stats survive rescans and unmounted drives |
@@ -75,6 +77,10 @@ skipped if it is missing).
 | Customisable layout | Presets (Orpheus Default, which shows the meters and vintage VU, Now Playing, Visualiser, Compact, Studio), resizable panels, per-visual toggles, detachable visualiser. Save your own layouts from the Layout menu (Save current layout…) and delete them there too; built-in names are reserved. All remembered, including the queue between sessions |
 | Lyrics | Sidecar `.lrc`, embedded tags, or [LRCLIB](https://lrclib.net); synced lyrics scroll and highlight the current line; click any synced line to jump to that point in the song. Show or hide the lyrics with the arrow (or the heading) in the lyrics header. The online search button appears only when no lyrics were found |
 | Sonos / network players | Discovery by SSDP on every network interface plus a scan for Sonos on the local subnet (works when a firewall blocks discovery replies), or add a player by IP. Sonos rooms and groups are listed as such and controlled through the group coordinator, with group volume. Files are streamed as-is where the player supports them; CUE tracks, unsupported codecs and anything beyond the player's limits (16-bit on Sonos S1, 48 kHz on all Sonos) are converted to WAV on the fly. The chosen player is remembered. Orpheus follows the player when it moves on to the next track by itself, and each output keeps its own volume (a network player's own volume is read back from it, including changes made in the Sonos app). The visualisers keep working: Orpheus silently decodes the same track and keeps it in step with the position the player reports, which it polls four times a second to catch each second ticking over. Their meters read as they would on your local output at its volume. Expect them to be within a fraction of a second of what you hear; if the track can't be decoded locally the visuals panel is dimmed with a note |
+
+![Selecting the quick outputs](docs/outputs.png)
+
+![Playlists](docs/playlists.png)
 
 ### Search language
 
@@ -117,6 +123,8 @@ For bit-perfect playback choose *Direct to hardware*, your DAC, and tick **Bit-p
 
 ## Sonos and other network players
 
+![Multi network player selection](docs/sonos.png)
+
 Players are found automatically (also at start-up when one was chosen before). If yours doesn't
 appear:
 
@@ -126,11 +134,47 @@ appear:
 3. The player fetches music from Orpheus on **TCP port 47100**. If your firewall is on, allow it
    (`install.sh` offers to do this for firewalld and ufw), for example
    `sudo firewall-cmd --permanent --add-port=47100/tcp && sudo firewall-cmd --reload` or
-   `sudo ufw allow 47100/tcp`.
+   `sudo ufw allow 47100/tcp`.   
+   
+## Media servers and network shares
+
+Open **Settings > Network**.
+
+**Media servers.** Orpheus looks for DLNA/UPnP servers when the tab opens: by SSDP, and by checking
+the local network for Plex's (32469) and MiniDLNA's (8200) DLNA ports, which helps where a
+firewall drops discovery replies. Choose **Add to library** beside a server, or type its address
+(for example `192.168.1.20`, `192.168.1.20:32469` or a description URL) and press **Add**.
+
+* **Plex:** turn on its DLNA server in Plex Web App under *Settings > Server > DLNA*
+  ([Plex support](https://support.plex.tv/?p=38893)). Plex doesn't offer DLNA search, so Orpheus
+  reads its *Albums* view; this takes a little longer on very large libraries, and happens in the
+  background.
+* Other servers are asked for every song in one search where they support it, otherwise their
+  folders are read, skipping views that repeat the same songs (genres, years, recently added,
+  playlists).
+* Orpheus asks for the original files, not transcoded copies, and streams them with byte-range
+  requests, so seeking is instant and nothing is downloaded in full.
+* Covers come from the server. If a server changes address, Orpheus finds it again and keeps
+  your ratings, play counts and playlists.
+
+**Network shares (SMB).** Choose **Add a network share…** and give the address
+(`smb://nas/music`, `\\nas\music\Albums` or `nas/music`), a user name and password (leave both
+empty for guest access) and, if you like, the badge to show. Orpheus checks it can open the share
+before adding it, then reads it like a music folder: tags, embedded and folder covers, CUE sheets
+and `.lrc` lyrics all work, and later scans only re-read files that changed. Nothing is mounted.
+Shares use the system's libsmbclient (part of Samba, installed on most desktops; `install.sh`
+offers it), loaded when needed; without it, Settings says so and everything else works.
+
+Passwords are kept in `~/.config/orpheus/credentials.toml`, readable only by you (not in your
+desktop's keyring). Servers and shares are re-read with the regular library scan. If one can't be
+reached, its songs are hidden until it's back (Settings shows why), and **Remove** hides them
+too; either way ratings, play counts and playlists are kept for when it returns.
 
 ## Themes
 
 ![Themes](docs/themes.png)
+
+![Orpheus with Mcintosh theme](docs/orpheus_mcintosh.png)
 
 Each equipment theme maps the hi-fi onto the window: the transport bar is the
 faceplate, the seek bar, visualisers and output selector are the dial window,
@@ -164,9 +208,10 @@ src/
   audio/analysis.rs    FFT spectrum, radial spectrum, spectrogram, scope, peak/VU ballistics (from the DAC feed)
   audio/replaygain.rs  EBU R128 scanning and playback gain
   audio/waveform.rs    cached waveform overview for the seek bar
-  library/             SQLite schema, scanner, query compiler
+  library/             SQLite schema, scanner (folders and SMB shares), query compiler, source badges
+  vfs/                 one way to open music: local files, media server URLs (HTTP ranges), SMB (libsmbclient)
   playlist/            play queue (shuffle/repeat/history), M3U
-  online/              artwork, lyrics, UPnP/Sonos discovery, control and streaming
+  online/              artwork, lyrics, UPnP/Sonos discovery, control and streaming, DLNA media servers
   themes.rs            theme definitions, accent colours, desktop light/dark detection
   app/                 UI controller: queue and tabs, library/playlist trees, output, quick outputs, appearance
 ui/                    Slint markup: theme, widgets, main window, visualiser window
@@ -177,15 +222,15 @@ Settings live in `~/.config/orpheus/settings.toml`, the library in
 
 ## Status and known limitations
 
-* Sonos control has been tested end to end against an emulated three-room Sonos household
-  (discovery by address, zone groups, joining and leaving rooms, room and group volume, transport,
-  seeking and streaming), and has been used with real Sonos Connect players.
-* Bit-perfect output has been verified at the decoder level (24/96 FLAC, WavPack, ALAC and AIFF
-  decode identically to the source PCM). End-to-end verification on a real DAC is still to do.
 * Sound processing (EQ, crossfeed, plugins) applies to this computer's outputs only: network
   players receive the original file. Changes are heard after the ~1 second already buffered.
 * Only LADSPA plugins are hosted (mono and stereo effects); LV2 and VST plugins are not.
 * Songs inside CUE sheets take their names from the .cue file, so the tag editor skips them.
+* Songs on media servers and network shares can't be tag-edited from Orpheus (edit them on the
+  server, or where the files live).
+* Media server support has been tested against emulated Plex-style (browse only) and
+  MiniDLNA-style (with search) servers, and SMB against a real Samba share with a password; not
+  yet against a real Plex Media Server.
 
 ## Online services
 

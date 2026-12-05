@@ -26,13 +26,33 @@ fn cache_file(artist: &str, album: &str) -> PathBuf {
 
 /// Find artwork without touching the network.
 pub fn local(t: &Track) -> Option<Vec<u8>> {
+    // Media server covers are fetched into the cache when the library syncs.
+    if crate::vfs::kind(&t.path) == crate::vfs::Kind::Http {
+        return std::fs::read(cache_file(t.group_artist(), &t.album)).ok();
+    }
     embedded(&t.path).or_else(|| folder_image(t.path.parent()?)).or_else(|| std::fs::read(cache_file(t.group_artist(), &t.album)).ok())
+}
+
+/// Store a media server's cover for an album (if none is cached yet).
+pub fn cache_remote(artist: &str, album: &str, url: &str) {
+    let f = cache_file(artist, album);
+    if f.exists() {
+        return;
+    }
+    match crate::vfs::http::get_bytes(url, 20 * 1024 * 1024) {
+        Ok(b) if b.len() > 256 && image::guess_format(&b).is_ok() => {
+            let _ = std::fs::create_dir_all(f.parent().unwrap());
+            let _ = std::fs::write(&f, b);
+        }
+        Ok(_) => {}
+        Err(e) => log::debug!("cover {url}: {e}"),
+    }
 }
 
 pub fn embedded(path: &Path) -> Option<Vec<u8>> {
     use lofty::picture::PictureType;
     use lofty::prelude::*;
-    let tagged = lofty::read_from_path(path).ok()?;
+    let tagged = crate::vfs::read_tags(path).ok()?;
     let mut best: Option<Vec<u8>> = None;
     for tag in tagged.tags() {
         for p in tag.pictures() {
@@ -49,8 +69,8 @@ pub fn embedded(path: &Path) -> Option<Vec<u8>> {
 
 pub fn folder_image(dir: &Path) -> Option<Vec<u8>> {
     let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
-    for e in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = e.path();
+    for e in crate::vfs::list_dir(dir).ok()? {
+        let p = e.path;
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         if !matches!(ext.as_str(), "jpg" | "jpeg" | "png") {
             continue;
@@ -60,7 +80,7 @@ pub fn folder_image(dir: &Path) -> Option<Vec<u8>> {
         candidates.push((rank, p));
     }
     candidates.sort();
-    candidates.first().and_then(|(_, p)| std::fs::read(p).ok())
+    candidates.first().and_then(|(_, p)| crate::vfs::read(p).ok())
 }
 
 fn get_bytes(url: &str) -> Result<Vec<u8>> {

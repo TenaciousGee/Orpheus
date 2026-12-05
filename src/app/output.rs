@@ -53,6 +53,7 @@ impl App {
         self.route_chosen(ri, keep);
         self.push_players();
         self.push_roots();
+        self.open_network_settings();
         self.build_quick_choices();
         self.ui.set_settings_tab(tab);
         self.ui.set_show_settings(true);

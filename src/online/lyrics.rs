@@ -102,8 +102,10 @@ pub fn local(t: &Track) -> Option<Lyrics> {
     if let (Some(n), Some(dir)) = (t.cue_index, t.path.parent()) {
         candidates.insert(0, dir.join(format!("{:02} - {}.lrc", n, t.display_title())));
     }
-    for c in candidates {
-        if let Ok(bytes) = std::fs::read(&c) {
+    // Media server tracks have no folder to hold a sidecar file.
+    let sidecars = crate::vfs::kind(&t.path) != crate::vfs::Kind::Http;
+    for c in candidates.into_iter().filter(|_| sidecars) {
+        if let Ok(bytes) = crate::vfs::read(&c) {
             let mut l = parse_lrc(&crate::cue::decode_text(&bytes));
             l.source = "Local .lrc".into();
             if !l.is_empty() {
@@ -111,9 +113,9 @@ pub fn local(t: &Track) -> Option<Lyrics> {
             }
         }
     }
-    if t.cue_index.is_none() {
+    if t.cue_index.is_none() && sidecars {
         use lofty::prelude::*;
-        if let Ok(tagged) = lofty::read_from_path(&t.path) {
+        if let Ok(tagged) = crate::vfs::read_tags(&t.path) {
             for tag in tagged.tags() {
                 if let Some(s) = tag.get_string(&ItemKey::Lyrics) {
                     let mut l = parse_lrc(s);

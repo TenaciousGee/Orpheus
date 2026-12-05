@@ -5,6 +5,7 @@
 
 pub mod query;
 pub mod scan;
+pub mod sources;
 pub mod tags;
 
 use crate::model::{now_unix, Track, TrackId};
@@ -237,6 +238,11 @@ impl Library {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(c.params.iter()), row_to_track)?;
         Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Songs present under one library root (a folder, share or server).
+    pub fn count_in_root(&self, root: &str) -> u64 {
+        self.conn.query_row("SELECT COUNT(*) FROM tracks WHERE present=1 AND root=?1", [root], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64
     }
 
     pub fn count(&self) -> u64 {

@@ -224,13 +224,17 @@ pub fn resolve(sheet: &CueSheet, base_dir: &Path, embedded_audio: Option<&Path>)
 /// same stem with any common audio extension, case-insensitively.
 pub fn resolve_file(base_dir: &Path, name: &str) -> PathBuf {
     let literal = base_dir.join(name);
-    if literal.exists() {
+    if !crate::vfs::is_remote(base_dir) && literal.exists() {
         return literal;
     }
     let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if let Ok(rd) = std::fs::read_dir(base_dir) {
-        for e in rd.flatten() {
-            let p = e.path();
+    // (Works for SMB folders too: one listing answers both questions.)
+    if let Ok(rd) = crate::vfs::list_dir(base_dir) {
+        if rd.iter().any(|e| e.path == literal) {
+            return literal;
+        }
+        for e in rd {
+            let p = e.path;
             let s = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
             let ext = p.extension().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
             if s == stem && crate::model::AUDIO_EXTENSIONS.contains(&ext.as_str()) {

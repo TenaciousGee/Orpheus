@@ -29,7 +29,12 @@ impl App {
         let all = self.lib.get_many(ids);
         // Songs inside a CUE sheet share one file: their tags live in the .cue.
         let (cue, mut files): (Vec<Track>, Vec<Track>) = all.into_iter().partition(|t| t.cue_index.is_some());
-        files.retain(|t| t.path.exists());
+        let remote = files.iter().any(|t| crate::vfs::is_remote(&t.path));
+        files.retain(|t| !crate::vfs::is_remote(&t.path) && t.path.exists());
+        if remote && files.is_empty() {
+            self.toast("Songs on media servers and network shares can't be edited from here");
+            return;
+        }
         let mut seen = std::collections::HashSet::new();
         files.retain(|t| seen.insert(t.path.clone()));
         if files.is_empty() {
