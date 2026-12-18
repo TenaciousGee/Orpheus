@@ -53,6 +53,14 @@ fn album_key(artist: &str, album: &str, source: &str) -> String {
     format!("{artist}\u{1}{album}\u{1}{source}")
 }
 
+/// Slot in the A-Z index: 0 for "#" (digits and symbols), 1 to 26 for A to Z.
+fn letter_slot(name: &str) -> usize {
+    match name.chars().next().map(|c| c.to_ascii_lowercase()) {
+        Some(c @ 'a'..='z') => (c as u8 - b'a') as usize + 1,
+        _ => 0,
+    }
+}
+
 fn source_of(t: &Track) -> String {
     if t.root.contains("://") {
         t.root.clone()
@@ -192,6 +200,97 @@ impl App {
         add_guides(&mut rows);
         self.lib_nodes = nodes;
         self.lib_model.set_vec(rows);
+        // Which letters of the A-Z index have artists.
+        let mut letters = [false; 27];
+        for a in &self.lib_groups {
+            letters[letter_slot(&a.name)] = true;
+        }
+        self.ui.set_lib_letters(ModelRc::from(Rc::new(VecModel::from(letters.to_vec()))));
+    }
+
+    /// Scroll the library to the first artist at or after `prefix` (a letter,
+    /// the start of a name, or "#" for names starting with a digit or symbol).
+    /// With no artist there, the nearest one after it; failing that, the last.
+    pub(super) fn jump_to_artist(&mut self, prefix: &str, select: bool) {
+        let artists: Vec<(usize, usize)> = self
+            .lib_nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(row, n)| if let LibNode::Artist(a) = n { Some((row, *a)) } else { None })
+            .collect();
+        let Some(&(last_row, _)) = artists.last() else { return };
+        let p = prefix.to_lowercase();
+        let row = if p == "#" {
+            artists.iter().find(|(_, a)| letter_slot(&self.lib_groups[*a].name) == 0).map_or(0, |x| x.0)
+        } else {
+            // Same order as the tree: names sorted by their lower-case form.
+            artists.iter().find(|(_, a)| self.lib_groups[*a].name.to_lowercase() >= p).map_or(last_row, |x| x.0)
+        };
+        let switched = self.show_library_tab();
+        if select {
+            self.lib_sel = std::iter::once(row).collect();
+            self.lib_anchor = Some(row);
+            self.flatten_library();
+        }
+        if switched {
+            // The library list has only just appeared: scroll once it has its size.
+            self.pending_jump = Some(row);
+        } else {
+            self.scroll_library_to(row);
+        }
+    }
+
+    fn scroll_library_to(&self, row: usize) {
+        self.ui.set_lib_jump_row(row as i32);
+        self.ui.set_lib_jump_seq(self.ui.get_lib_jump_seq().wrapping_add(1));
+    }
+
+    /// Typing in the window: letters and digits (one after another, quickly)
+    /// jump to the artist whose name starts that way.
+    pub(super) fn type_jump(&mut self, text: &str) -> bool {
+        let mut chars = text.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else { return false };
+        if !c.is_alphanumeric() || self.lib_groups.is_empty() {
+            return false;
+        }
+        if self.type_at.elapsed() > Duration::from_millis(1100) {
+            self.type_buf.clear();
+        }
+        self.type_buf.extend(c.to_lowercase());
+        self.type_at = Instant::now();
+        let prefix = self.type_buf.clone();
+        self.jump_to_artist(&prefix, true);
+        // Shown over the list: "B", then "Be", "Bea"…
+        let mut hint: String = prefix.chars().take(1).flat_map(char::to_uppercase).collect();
+        hint.extend(prefix.chars().skip(1));
+        self.ui.set_jump_hint(ss(hint));
+        true
+    }
+
+    /// Clear the typed-jump hint once typing stops.
+    pub(super) fn tick_type_jump(&mut self) {
+        if let Some(row) = self.pending_jump.take() {
+            self.scroll_library_to(row);
+        }
+        if !self.ui.get_jump_hint().is_empty() && self.type_at.elapsed() > Duration::from_millis(1100) {
+            self.ui.set_jump_hint(ss(""));
+            self.type_buf.clear();
+        }
+    }
+
+    /// Bring the Library tab forward; true if it wasn't showing.
+    fn show_library_tab(&mut self) -> bool {
+        if self.ui.get_left_split() {
+            return false;
+        }
+        if let Some(i) = self.settings.layout.left_tabs.iter().position(|t| t == "Library") {
+            if self.ui.get_left_tab() != i as i32 {
+                self.ui.set_left_tab(i as i32);
+                self.read_layout_from_ui();
+                return true;
+            }
+        }
+        false
     }
 
     fn lib_node_tracks(&self, n: LibNode) -> Vec<&Track> {

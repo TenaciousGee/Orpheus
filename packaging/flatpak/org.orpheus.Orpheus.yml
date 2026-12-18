@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 The Orpheus contributors
+#
+# Flatpak manifest for Orpheus. Build it with ./build-flatpak.sh (next to this
+# file), which also generates cargo-sources.json, the list of Rust crates that
+# the build downloads ahead of time (Flatpak builds run without network).
+
+app-id: org.orpheus.Orpheus
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: orpheus
+
+finish-args:
+  # Window, with GPU drawing on Wayland or X11
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+
+  # Sound through PipeWire or PulseAudio, and the sound cards themselves for
+  # "Direct to hardware" (bit-perfect) output, which needs /dev/snd.
+  - --socket=pulseaudio
+  - --filesystem=xdg-run/pipewire-0:ro
+  - --device=all
+
+  # Sonos and UPnP players (they fetch music from Orpheus on TCP 47100),
+  # DLNA media servers, and online artwork and lyrics.
+  - --share=network
+
+  # Music. Add other folders with, for example:
+  #   flatpak override --user --filesystem=/srv/music org.orpheus.Orpheus
+  - --filesystem=xdg-music
+  - --filesystem=/run/media
+  - --filesystem=/media
+  - --filesystem=/mnt
+
+  # Desktop media controls (MPRIS: KDE, GNOME, media keys, KDE Connect)
+  - --own-name=org.mpris.MediaPlayer2.orpheus
+
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - /lib/*.a
+  - /share/man
+  - /share/doc
+
+modules:
+  # FFmpeg, trimmed to what Orpheus asks of it: decoding Opus, WavPack, Monkey's
+  # Audio and Musepack (and anything else Symphonia can't) to raw PCM, from
+  # files, pipes or HTTP (media servers and network shares).
+  - name: ffmpeg
+    config-opts:
+      - --disable-doc
+      - --disable-debug
+      - --disable-static
+      - --enable-shared
+      - --disable-autodetect
+      - --disable-x86asm
+      - --disable-everything
+      - --disable-ffplay
+      - --disable-avdevice
+      - --enable-ffmpeg
+      - --enable-ffprobe
+      - --enable-network
+      - --enable-protocol=file,pipe,http,tcp
+      - --enable-demuxer=ogg,wv,ape,mpc,mpc8,matroska,mov,flac,mp3,aac,wav,aiff,caf,tta,tak,dsf
+      - --enable-parser=opus,vorbis,flac,mpegaudio,aac
+      - --enable-decoder=opus,vorbis,wavpack,ape,mpc7,mpc8,flac,mp3,mp3float,aac,alac,tta,tak,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be
+      - --enable-encoder=pcm_s32le
+      - --enable-muxer=pcm_s32le
+      - --enable-filter=aresample,aformat,anull,atrim,abuffer,abuffersink
+    sources:
+      - type: git
+        url: https://github.com/FFmpeg/FFmpeg.git
+        tag: n8.1.4
+        commit: b591b1fc0f69af869a2462963b96ef8aeeb456b6
+
+  - name: orpheus
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/orpheus/cargo
+        CARGO_NET_OFFLINE: 'true'
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml --verbose
+      - cargo --offline build --release --verbose
+      - install -Dm755 target/release/orpheus /app/bin/orpheus
+      - install -Dm644 packaging/org.orpheus.Orpheus.desktop /app/share/applications/org.orpheus.Orpheus.desktop
+      - install -Dm644 packaging/org.orpheus.Orpheus.metainfo.xml /app/share/metainfo/org.orpheus.Orpheus.metainfo.xml
+      - install -Dm644 assets/orpheus-256.png /app/share/icons/hicolor/256x256/apps/org.orpheus.Orpheus.png
+      - install -Dm644 LICENSE /app/share/licenses/org.orpheus.Orpheus/LICENSE
+      - install -Dm644 THIRD-PARTY-LICENSES.md /app/share/licenses/org.orpheus.Orpheus/THIRD-PARTY-LICENSES.md
+    sources:
+      # The source tree this file lives in (two folders up), without build output.
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - .git
+          - packaging/flatpak/.flatpak-builder
+          - packaging/flatpak/build-dir
+          - packaging/flatpak/repo
+          - packaging/flatpak/orpheus.flatpak
+      # Every crate in Cargo.lock, with checksums (made by build-flatpak.sh).
+      - cargo-sources.json

@@ -4,7 +4,7 @@
 import { LineEdit, ComboBox, SpinBox, ListView, TabWidget, Palette, ScrollView, AboutSlint } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
 export { Theme }
-import { Icon, IconButton, PlayButton, Stars, Chip, Badge, GoldSlider, Splitter, HSplitter, SectionLabel, MenuItem, GoldButton, GoldCheck, TipArea, Tip, EqFader } from "widgets.slint";
+import { Icon, IconButton, PlayButton, Stars, Chip, Badge, GoldSlider, Splitter, HSplitter, SectionLabel, MenuItem, GoldButton, GoldCheck, TipArea, Tip, EqFader, SourceBadge } from "widgets.slint";
 import { VisualPanel, VisualiserWindow, Band, Meter } from "visuals.slint";
 
 export { VisualiserWindow, Band, Meter }
@@ -26,6 +26,7 @@ export struct TrackRow {
     selected: bool,
     cue: bool,
     missing: bool,    // the file has gone
+    badge: string,    // network source ("Plex", "NAS"); empty when local or hidden
 }
 
 export struct TreeRow {
@@ -41,6 +42,17 @@ export struct TreeRow {
     icon: image,      // playlist mosaic
     has-icon: bool,
     missing: bool,
+    badge: string,    // network source of an album ("Plex"); empty when local
+}
+
+/// A media server or network share in Settings > Network.
+export struct NetRow {
+    root: string,
+    name: string,
+    detail: string,
+    label: string,
+    added: bool,
+    problem: bool,
 }
 
 export struct LyricLine {
@@ -326,11 +338,22 @@ component TrackRowView inherits Rectangle {
                     background: Theme.text-faint;
                 }
             }
-            if root.compact: Text {
-                text: root.data.artist;
-                color: Theme.text-dim;
-                font-size: 11px;
-                overflow: elide;
+            if root.compact: Rectangle {
+                height: artist-t.preferred-height;
+                artist-t := Text {
+                    x: 0;
+                    width: root.data.badge == "" ? parent.width : min(parent.width - (root.data.badge.character-count * 6.4px + 20px), self.preferred-width);
+                    text: root.data.artist;
+                    color: Theme.text-dim;
+                    font-size: 11px;
+                    overflow: elide;
+                }
+                if root.data.badge != "": SourceBadge {
+                    x: artist-t.width + 6px;
+                    y: (parent.height - self.height) / 2;
+                    text: root.data.badge;
+                    strong: root.data.selected;
+                }
             }
         }
         if !root.compact: Text {
@@ -341,13 +364,25 @@ component TrackRowView inherits Rectangle {
             overflow: elide;
             vertical-alignment: center;
         }
-        if !root.compact: Text {
+        if !root.compact: Rectangle {
             width: root.c-album;
-            text: root.data.album + (root.data.year == "" ? "" : "  \u{00B7} " + root.data.year);
-            color: Theme.text-dim;
-            font-size: 12.5px;
-            overflow: elide;
-            vertical-alignment: center;
+            album-t := Text {
+                x: 0;
+                // Leave room for the source badge right after the album.
+                width: root.data.badge == "" ? parent.width : min(parent.width - (root.data.badge.character-count * 6.4px + 20px), self.preferred-width);
+                height: parent.height;
+                text: root.data.album + (root.data.year == "" ? "" : "  \u{00B7} " + root.data.year);
+                color: Theme.text-dim;
+                font-size: 12.5px;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+            if root.data.badge != "": SourceBadge {
+                x: album-t.width + 6px;
+                y: (parent.height - self.height) / 2;
+                text: root.data.badge;
+                strong: root.data.selected;
+            }
         }
         Rectangle {
             width: 18px;
@@ -549,7 +584,9 @@ component TreeRowView inherits Rectangle {
         Rectangle {
             horizontal-stretch: 1;
             label-t := Text {
-                width: parent.width;
+                // Leave room for the source badge right after the name.
+                x: 0;
+                width: root.data.badge == "" ? parent.width : min(parent.width - (root.data.badge.character-count * 6.4px + 20px), self.preferred-width);
                 height: parent.height;
                 text: root.data.label;
                 color: root.data.missing ? Theme.text-faint : root.data.selected ? Theme.accent-bright : root.data.kind == "song" ? Theme.text-dim : Theme.text;
@@ -563,11 +600,80 @@ component TreeRowView inherits Rectangle {
                 height: 1px;
                 background: Theme.text-faint;
             }
+            if root.data.badge != "": SourceBadge {
+                x: label-t.width + 6px;
+                y: (parent.height - self.height) / 2;
+                text: root.data.badge;
+                strong: root.data.selected;
+            }
         }
         Text {
             text: root.data.detail;
             color: Theme.text-faint;
             font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// A-Z index beside the library: click or drag to jump to artists by letter.
+component AzStrip inherits Rectangle {
+    in property <[bool]> available;   // 27 entries: "#", then A to Z
+    callback jump(string);
+    property <[string]> letters: ["#", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"];
+    property <length> step: root.height / 27;
+    property <int> current: -1;
+    width: 16px;
+    border-radius: 8px;
+    background: ta.pressed || ta.has-hover ? Theme.panel-2 : transparent;
+    function pick(y: length) {
+        let i = Math.max(0, Math.min(26, Math.floor(y / root.step)));
+        if i != root.current {
+            root.current = i;
+            root.jump(root.letters[i]);
+        }
+    }
+    for l[i] in root.letters: Text {
+        y: i * root.step;
+        width: root.width;
+        height: root.step;
+        text: l;
+        font-size: Math.min(10.5px, root.step * 0.82);
+        font-weight: ta.pressed && i == root.current ? 700 : 500;
+        color: ta.pressed && i == root.current ? Theme.accent-bright : root.available[i] ? Theme.text-dim : Theme.text-faint.with-alpha(0.45);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.current = -1;
+                root.pick(self.mouse-y);
+            }
+        }
+        moved => {
+            if self.pressed {
+                root.pick(self.mouse-y);
+            }
+        }
+    }
+    // The letter under your finger, big, while dragging.
+    if ta.pressed && root.current >= 0: Rectangle {
+        x: -52px;
+        y: Math.max(0px, Math.min(root.height - 44px, ta.mouse-y - 22px));
+        width: 44px;
+        height: 44px;
+        border-radius: 10px;
+        background: Theme.accent;
+        drop-shadow-blur: 8px;
+        drop-shadow-color: #0008;
+        Text {
+            text: root.letters[root.current];
+            color: Theme.on-accent;
+            font-size: 22px;
+            font-weight: 700;
+            horizontal-alignment: center;
             vertical-alignment: center;
         }
     }
@@ -589,8 +695,20 @@ component LeftPane inherits Rectangle {
     callback tree-context(string, int, length, length);
     callback drop-on-playlist(data-transfer, int);
     callback pl-button(string);
+    // A-Z index and type-to-jump
+    in property <[bool]> lib-letters;
+    in property <int> lib-jump-row;
+    in property <int> lib-jump-seq;
+    in property <string> jump-hint;
+    callback jump-letter(string);
     property <bool> is-lib: root.which == "Library";
     property <string> pane: root.is-lib ? "lib" : "pl";
+    // A jump puts the artist at the top of the list (as far as the list allows).
+    changed lib-jump-seq => {
+        if root.is-lib {
+            tree-list.content-y = Math.max(-(root.lib-jump-row * 28px), Math.min(0px, tree-list.visible-height - tree-list.content-height));
+        }
+    }
     VerticalLayout {
         spacing: 6px;
         if root.is-lib: VerticalLayout {
@@ -647,8 +765,11 @@ component LeftPane inherits Rectangle {
             IconButton { tooltip: "New auto-playlist"; icon: Icons.bolt; clicked => { root.pl-button("auto"); } }
             IconButton { tooltip: "Import M3U / M3U8 playlists"; icon: Icons.import; filled: false; clicked => { root.pl-button("import"); } }
         }
-        ListView {
-            vertical-stretch: 1;
+        HorizontalLayout {
+          vertical-stretch: 1;
+          spacing: 2px;
+          tree-list := ListView {
+            horizontal-stretch: 1;
             for r[i] in (root.is-lib ? root.lib-tree : root.pl-tree): TreeRowView {
                 data: r;
                 index: i;
@@ -660,6 +781,11 @@ component LeftPane inherits Rectangle {
                 context(x, px, py) => { root.tree-context(root.pane, x, px, py); }
                 dropped-on(d, x) => { root.drop-on-playlist(d, x); }
             }
+          }
+          if root.is-lib && root.lib-tree.length > 0: AzStrip {
+              available: root.lib-letters;
+              jump(l) => { root.jump-letter(l); }
+          }
         }
         if root.is-lib: Text {
             text: "Drag artists, albums or songs into the queue";
@@ -672,6 +798,24 @@ component LeftPane inherits Rectangle {
             color: Theme.text-faint;
             font-size: 10.5px;
             horizontal-alignment: center;
+        }
+    }    // What you've typed to jump, shown briefly over the list.
+    if root.is-lib && root.jump-hint != "": Rectangle {
+        x: (root.width - self.width) / 2;
+        y: root.height * 0.42;
+        width: Math.max(64px, hint-t.preferred-width + 32px);
+        height: 52px;
+        border-radius: 12px;
+        background: Theme.accent;
+        drop-shadow-blur: 10px;
+        drop-shadow-color: #0008;
+        hint-t := Text {
+            text: root.jump-hint;
+            color: Theme.on-accent;
+            font-size: 24px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
         }
     }
 }
@@ -889,6 +1033,12 @@ export component AppWindow inherits Window {
     // ---- Left pane ----
     in property <[string]> left-tabs: ["Library", "Playlists"];
     in-out property <int> left-tab;
+    in property <[bool]> lib-letters;
+    in property <int> lib-jump-row;
+    in property <int> lib-jump-seq;
+    in property <string> jump-hint;
+    callback jump-letter(string);
+    callback type-jump(string) -> bool;
     in-out property <bool> left-split;
     in-out property <float> left-split-ratio: 0.6;
     in property <[TreeRow]> lib-tree;
@@ -956,6 +1106,23 @@ export component AppWindow inherits Window {
     in-out property <bool> show-settings;
     in-out property <int> settings-tab;
     in property <[string]> roots;
+    // Settings > Network
+    in property <[NetRow]> net-servers;
+    in property <[NetRow]> net-shares;
+    in property <bool> net-searching;
+    in property <string> net-status;
+    in property <string> smb-note;
+    in-out property <string> net-address;
+    in-out property <bool> share-form;
+    in-out property <string> share-url;
+    in-out property <string> share-user;
+    in-out property <string> share-pass;
+    in-out property <string> share-group;
+    in-out property <string> share-label;
+    in property <bool> share-checking;
+    in-out property <bool> badges-library: true;
+    in-out property <bool> badges-queue: true;
+    in property <string> share-status;
     in property <[string]> routes;
     in-out property <int> route-index;
     in property <[string]> out-devices;
@@ -1135,6 +1302,11 @@ export component AppWindow inherits Window {
     callback open-settings(int);
     callback apply-settings();
     callback add-root();
+    callback net-action(string, string);      // "add" / "remove" / "search" / "sync", root
+    callback net-label(string, string);       // root, badge text
+    callback net-add-address(string);
+    callback share-connect();
+    callback badges-changed();
     callback remove-root(int);
     callback rescan();
     callback route-chosen(int);
@@ -1166,6 +1338,10 @@ export component AppWindow inherits Window {
                 return accept;
             }
             if (ev.text == Key.RightArrow && ev.modifiers.alt) { root.next(); return accept; }
+            // Type a letter (or the start of a name) to jump to an artist in the library.
+            if (!ev.modifiers.control && !ev.modifiers.alt && !ev.modifiers.meta && ev.text != "" && root.type-jump(ev.text)) {
+                return accept;
+            }
             if (ev.text == Key.LeftArrow && ev.modifiers.alt) { root.prev(); return accept; }
             reject
         }
@@ -1370,7 +1546,7 @@ export component AppWindow inherits Window {
                         active: root.show-visuals;
                         clicked => { root.show-visuals = !root.show-visuals; root.layout-changed(); }
                     }
-                    IconButton { y: 26px; tint-normal: Theme.face-text-dim; tint-hover: Theme.face-text; tooltip: "Themes and colours"; icon: Icons.palette; filled: false; clicked => { root.open-settings(5); } }
+                    IconButton { y: 26px; tint-normal: Theme.face-text-dim; tint-hover: Theme.face-text; tooltip: "Themes and colours"; icon: Icons.palette; filled: false; clicked => { root.open-settings(6); } }
                     IconButton { y: 26px; tint-normal: Theme.face-text-dim; tint-hover: Theme.face-text; tooltip: "Settings"; icon: Icons.settings; filled: false; clicked => { root.open-settings(0); } }
                     Rectangle { width: 8px; }
                     Rectangle {
@@ -1383,7 +1559,7 @@ export component AppWindow inherits Window {
                     OutputSelector {
                         outputs: root.quick-outputs;
                         chosen(i) => { root.quick-output(i); }
-                        configure => { root.open-settings(8); }
+                        configure => { root.open-settings(9); }
                     }
                 }
 
@@ -1527,6 +1703,11 @@ export component AppWindow inherits Window {
                         tree-context(p, i, x, y) => { root.ctx-x = x; root.ctx-y = y; root.tree-context(p, i); tree-menu.show(); }
                         drop-on-playlist(d, i) => { root.drop-on-playlist(d, i); }
                         pl-button(b) => { root.pl-button(b); }
+                        lib-letters: root.lib-letters;
+                        lib-jump-row: root.lib-jump-row;
+                        lib-jump-seq: root.lib-jump-seq;
+                        jump-hint: root.jump-hint;
+                        jump-letter(l) => { root.jump-letter(l); }
                     }
                     if root.left-split: VerticalLayout {
                         vertical-stretch: 1;
@@ -1546,6 +1727,11 @@ export component AppWindow inherits Window {
                             tree-context(p, i, x, y) => { root.ctx-x = x; root.ctx-y = y; root.tree-context(p, i); tree-menu.show(); }
                             drop-on-playlist(d, i) => { root.drop-on-playlist(d, i); }
                             pl-button(b) => { root.pl-button(b); }
+                            lib-letters: root.lib-letters;
+                            lib-jump-row: root.lib-jump-row;
+                            lib-jump-seq: root.lib-jump-seq;
+                            jump-hint: root.jump-hint;
+                            jump-letter(l) => { root.jump-letter(l); }
                         }
                         HSplitter {
                             dragged(d) => {
@@ -1569,6 +1755,11 @@ export component AppWindow inherits Window {
                             tree-context(p, i, x, y) => { root.ctx-x = x; root.ctx-y = y; root.tree-context(p, i); tree-menu.show(); }
                             drop-on-playlist(d, i) => { root.drop-on-playlist(d, i); }
                             pl-button(b) => { root.pl-button(b); }
+                            lib-letters: root.lib-letters;
+                            lib-jump-row: root.lib-jump-row;
+                            lib-jump-seq: root.lib-jump-seq;
+                            jump-hint: root.jump-hint;
+                            jump-letter(l) => { root.jump-letter(l); }
                         }
                     }
                 }
@@ -2152,7 +2343,7 @@ export component AppWindow inherits Window {
                 out-ta := TipArea {
                     tooltip: "Output settings";
                     mouse-cursor: pointer;
-                    clicked => { root.open-settings(1); }
+                    clicked => { root.open-settings(2); }
                 }
             }
         }
@@ -2234,7 +2425,7 @@ export component AppWindow inherits Window {
     // ================= Overlays =================
     if root.show-settings: Overlay {
         title: "Settings";
-        panel-width: 800px;
+        panel-width: 880px;
         panel-height: 680px;
         close => { root.show-settings = false; }
         TabWidget {
@@ -2280,6 +2471,203 @@ export component AppWindow inherits Window {
                         text: root.ffmpeg-ok ? "FFmpeg found: Opus, WavPack, APE and Musepack playback enabled." : "FFmpeg not found: install it to play Opus, WavPack, APE and Musepack.";
                         color: root.ffmpeg-ok ? Theme.text-faint : Theme.danger;
                         font-size: 11px;
+                    }
+                }
+            }
+            Tab {
+                title: "Network";
+                ScrollView {
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        Text { text: "Media servers"; color: Theme.text; font-weight: 600; }
+                        Text {
+                            text: "Plex, Jellyfin, Emby, MiniDLNA, Synology and other DLNA/UPnP servers. Their music joins your library, marked with the server's name.";
+                            color: Theme.text-dim;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                        Rectangle {
+                            background: Theme.panel-2;
+                            border-radius: 6px;
+                            height: max(46px, min(4, root.net-servers.length) * 46px + 4px);
+                            if root.net-servers.length == 0: Text {
+                                text: root.net-searching ? "Looking for media servers\u{2026}" : "No media servers found. Add one by address below.";
+                                color: Theme.text-faint;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            ListView {
+                                for s in root.net-servers: Rectangle {
+                                    height: 46px;
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 8px;
+                                        spacing: 10px;
+                                        Icon { y: 15px; width: 16px; height: 16px; commands: Icons.server; filled: false; tint: s.added ? Theme.accent : Theme.text-faint; }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+                                            Text { text: s.name; color: Theme.text; overflow: elide; }
+                                            Text { text: s.detail; color: s.problem ? Theme.danger : Theme.text-faint; font-size: 11px; overflow: elide; }
+                                        }
+                                        if s.added: Text { text: "Badge"; color: Theme.text-faint; font-size: 11px; vertical-alignment: center; }
+                                        if s.added: LineEdit {
+                                            y: 7px;
+                                            width: 110px;
+                                            height: 32px;
+                                            text: s.label;
+                                            edited(t) => { root.net-label(s.root, t); }
+                                        }
+                                        GoldButton {
+                                            y: 7px;
+                                            text: s.added ? "Remove" : "Add to library";
+                                            primary: !s.added;
+                                            clicked => { root.net-action(s.added ? "remove" : "add", s.root); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            GoldButton {
+                                text: root.net-searching ? "Searching\u{2026}" : "Search again";
+                                enabled: !root.net-searching;
+                                clicked => { root.net-action("search", ""); }
+                            }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                placeholder-text: "Or add a server by address, e.g. 192.168.1.20 (Plex: port 32469)";
+                                text <=> root.net-address;
+                                accepted(t) => { root.net-add-address(t); }
+                            }
+                            GoldButton { text: "Add"; enabled: root.net-address != ""; clicked => { root.net-add-address(root.net-address); } }
+                        }
+                        Text { text: root.net-status; color: Theme.text-faint; font-size: 11px; wrap: word-wrap; }
+
+                        Rectangle { height: 6px; }
+                        Text { text: "Network shares"; color: Theme.text; font-weight: 600; }
+                        Text {
+                            text: "Folders on a NAS or another computer, shared over SMB (Windows file sharing). Orpheus reads them directly: there's nothing to mount.";
+                            color: Theme.text-dim;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                        if root.smb-note != "": Text { text: root.smb-note; color: Theme.danger; font-size: 11.5px; wrap: word-wrap; }
+                        if root.net-shares.length > 0: Rectangle {
+                            background: Theme.panel-2;
+                            border-radius: 6px;
+                            height: min(4, root.net-shares.length) * 46px + 4px;
+                            ListView {
+                                for s in root.net-shares: Rectangle {
+                                    height: 46px;
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 8px;
+                                        spacing: 10px;
+                                        Icon { y: 15px; width: 16px; height: 16px; commands: Icons.folder; filled: false; tint: Theme.accent; }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+                                            Text { text: s.name; color: Theme.text; overflow: elide; }
+                                            Text { text: s.detail; color: s.problem ? Theme.danger : Theme.text-faint; font-size: 11px; overflow: elide; }
+                                        }
+                                        Text { text: "Badge"; color: Theme.text-faint; font-size: 11px; vertical-alignment: center; }
+                                        LineEdit {
+                                            y: 7px;
+                                            width: 110px;
+                                            height: 32px;
+                                            text: s.label;
+                                            edited(t) => { root.net-label(s.root, t); }
+                                        }
+                                        GoldButton { y: 7px; text: "Remove"; clicked => { root.net-action("remove", s.root); } }
+                                    }
+                                }
+                            }
+                        }
+                        if !root.share-form: HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            GoldButton { text: "Add a network share\u{2026}"; clicked => { root.share-form = true; } }
+                            if root.net-shares.length > 0: GoldButton { text: "Rescan shares and servers"; clicked => { root.net-action("sync", ""); } }
+                        }
+                        if root.share-form: Rectangle {
+                            background: Theme.panel-2;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { width: 90px; text: "Address"; color: Theme.text-dim; vertical-alignment: center; }
+                                    LineEdit { horizontal-stretch: 1; placeholder-text: "smb://nas/music  or  \\\\nas\\music\\Albums"; text <=> root.share-url; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { width: 90px; text: "User name"; color: Theme.text-dim; vertical-alignment: center; }
+                                    LineEdit { horizontal-stretch: 1; placeholder-text: "Leave empty for guest access"; text <=> root.share-user; }
+                                    Text { text: "Password"; color: Theme.text-dim; vertical-alignment: center; }
+                                    LineEdit { horizontal-stretch: 1; input-type: password; text <=> root.share-pass; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { width: 90px; text: "Workgroup"; color: Theme.text-dim; vertical-alignment: center; }
+                                    LineEdit { horizontal-stretch: 1; placeholder-text: "Usually not needed"; text <=> root.share-group; }
+                                    Text { text: "Badge"; color: Theme.text-dim; vertical-alignment: center; }
+                                    LineEdit { horizontal-stretch: 1; placeholder-text: "e.g. NAS (default: server name)"; text <=> root.share-label; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: root.share-status;
+                                        color: Theme.text-faint;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                        vertical-alignment: center;
+                                    }
+                                    GoldButton { text: "Cancel"; clicked => { root.share-form = false; } }
+                                    GoldButton {
+                                        text: root.share-checking ? "Connecting\u{2026}" : "Connect";
+                                        primary: true;
+                                        enabled: !root.share-checking && root.share-url != "";
+                                        clicked => { root.share-connect(); }
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle { height: 6px; }
+                        Text { text: "Source badges"; color: Theme.text; font-weight: 600; }
+                        Text {
+                            text: "Music that isn't stored on this computer is marked with the name of its server or share. Show the badges:";
+                            color: Theme.text-dim;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 24px;
+                            GoldCheck {
+                                text: "In the library pane";
+                                checked <=> root.badges-library;
+                                toggled => { root.badges-changed(); }
+                            }
+                            GoldCheck {
+                                text: "In the play queue and playlists";
+                                checked <=> root.badges-queue;
+                                toggled => { root.badges-changed(); }
+                            }
+                        }
+                        Text {
+                            text: "Share passwords are kept in a file only you can read. Songs on servers and shares that can't be reached are hidden until they're back; ratings, play counts and playlists are kept.";
+                            color: Theme.text-faint;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                        Rectangle { vertical-stretch: 1; }
                     }
                 }
             }

@@ -8,6 +8,7 @@ pub mod dsp;
 pub mod engine;
 pub mod ladspa;
 pub mod mirror;
+pub mod pulse;
 pub mod replaygain;
 pub mod resample;
 pub mod waveform;

@@ -190,6 +190,10 @@ pub struct App {
     net_searched: Option<Instant>,
     /// A source was added while a scan was running: scan again after it.
     sync_again: bool,
+    /// Type-to-jump in the library: what's been typed, and when.
+    type_buf: String,
+    type_at: Instant,
+    pending_jump: Option<usize>,
     last_scan: Instant,
     pl_icons: HashMap<i64, (String, slint::Image)>,
     pl_icons_pending: HashMap<i64, String>,
@@ -314,6 +318,9 @@ impl App {
             source_status: HashMap::new(),
             net_searched: None,
             sync_again: false,
+            type_buf: String::new(),
+            type_at: Instant::now(),
+            pending_jump: None,
             last_scan: Instant::now(),
             pl_icons: HashMap::new(),
             pl_icons_pending: HashMap::new(),
@@ -593,6 +600,12 @@ impl App {
         on!(on_net_add_address, |a, addr: SharedString| a.net_add_address(&addr));
         on!(on_share_connect, |a| a.share_connect());
         on!(on_badges_changed, |a| a.badges_changed());
+        on!(on_jump_letter, |a, l: SharedString| a.jump_to_artist(&l, false));
+        {
+            // Returns whether the key was used, so other shortcuts still work.
+            let app = app.clone();
+            ui.on_type_jump(move |t| app.try_borrow_mut().map(|mut a| a.type_jump(&t)).unwrap_or(false));
+        }
         on!(on_apply_settings, |a| a.apply_settings());
         on!(on_add_root, |a| {
             if let Some(dir) = rfd::FileDialog::new().set_title("Add music folder").pick_folder() {
@@ -662,6 +675,7 @@ impl App {
     // Periodic work
 
     fn tick(&mut self) {
+        self.tick_type_jump();
         self.tick_mpris();
         if self.dsp_dirty && self.last_tick.elapsed() < Duration::from_secs(1) && self.dsp_save_at.elapsed() > Duration::from_secs(2) {
             self.dsp_dirty = false;
@@ -1711,7 +1725,7 @@ impl App {
         });
     }
 
-    fn read_layout_from_ui(&mut self) {
+    pub(super) fn read_layout_from_ui(&mut self) {
         let ui = &self.ui;
         let l = &mut self.settings.layout;
         l.show_sidebar = ui.get_show_sidebar();

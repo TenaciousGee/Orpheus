@@ -106,6 +106,8 @@ fn search_dirs() -> Vec<PathBuf> {
     }
     for d in [
         "/usr/lib/ladspa",
+        // Flatpak: plugins bundled with the app.
+        "/app/lib/ladspa",
         "/usr/lib64/ladspa",
         "/usr/local/lib/ladspa",
         "/usr/lib/x86_64-linux-gnu/ladspa",

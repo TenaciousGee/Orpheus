@@ -487,3 +487,24 @@ export component EqFader inherits Rectangle {
         }
     }
 }
+
+/// Where an album lives when it isn't on this computer: "Plex", "NAS"…
+export component SourceBadge inherits Rectangle {
+    in property <string> text;
+    in property <bool> strong;
+    height: 16px;
+    width: bt.preferred-width + 12px;
+    border-radius: 4px;
+    background: root.strong ? Theme.accent.with-alpha(0.22) : Theme.accent.with-alpha(0.12);
+    border-width: 1px;
+    border-color: Theme.accent.with-alpha(0.45);
+    bt := Text {
+        text: root.text;
+        color: Theme.accent-bright;
+        font-size: 9.5px;
+        font-weight: 600;
+        letter-spacing: 0.3px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}

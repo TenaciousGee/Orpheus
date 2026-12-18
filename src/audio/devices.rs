@@ -95,6 +95,20 @@ fn running(process: &str) -> bool {
     Command::new("pgrep").args(["-x", process]).output().map(|o| o.status.success()).unwrap_or(false)
 }
 
+/// A sound server's socket in the user's runtime directory. Inside a Flatpak
+/// the host's processes can't be seen, but the sockets it was given can.
+fn socket(rel: &str) -> bool {
+    std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|d| std::path::Path::new(&d).join(rel).exists())
+}
+
+fn pipewire_up() -> bool {
+    socket("pipewire-0") || running("pipewire")
+}
+
+fn pulse_up() -> bool {
+    socket("pulse/native") || std::env::var_os("PULSE_SERVER").is_some() || running("pulseaudio") || running("pipewire-pulse")
+}
+
 /// Routes usable on this machine, most direct first.
 pub fn available_routes() -> Vec<Route> {
     let hints = alsa_pcm_hints();
@@ -103,10 +117,10 @@ pub fn available_routes() -> Vec<Route> {
     if !direct_devices().is_empty() {
         v.push(Route::Direct);
     }
-    if has_hint("pipewire") && running("pipewire") {
+    if has_hint("pipewire") && pipewire_up() {
         v.push(Route::PipeWire);
     }
-    if has_hint("pulse") && (running("pulseaudio") || running("pipewire-pulse")) {
+    if has_hint("pulse") && pulse_up() {
         v.push(Route::Pulse);
     }
     v.push(Route::Default);
@@ -230,6 +244,15 @@ fn parse_pw_dump(json: &str) -> Vec<OutDevice> {
 }
 
 pub fn pulse_sinks() -> Vec<OutDevice> {
+    let v = pulse_sinks_pactl();
+    if !v.is_empty() {
+        return v;
+    }
+    // No pactl (a Flatpak, say): ask libpulse directly.
+    super::pulse::sinks()
+}
+
+pub(crate) fn pulse_sinks_pactl() -> Vec<OutDevice> {
     match Command::new("pactl").env("LC_ALL", "C").args(["list", "sinks"]).output() {
         Ok(o) if o.status.success() => parse_pactl(&String::from_utf8_lossy(&o.stdout)),
         _ => Vec::new(),
