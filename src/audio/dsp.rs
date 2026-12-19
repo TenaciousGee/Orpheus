@@ -14,6 +14,15 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+/// Settings closer to neutral than these count as off, so a slider left a
+/// hair from zero doesn't keep the processing (and its dither) running.
+const NEUTRAL_EQ_DB: f32 = 0.01;
+const NEUTRAL_BALANCE: f32 = 0.001;
+const NEUTRAL_WIDTH: f32 = 0.001;
+/// Equaliser band shape: Q of about 1.41 is one octave wide, so the ten
+/// octave-spaced bands meet without gaps or big overlaps.
+const EQ_BAND_Q: f64 = std::f64::consts::SQRT_2;
+
 /// Centre frequencies of the graphic equaliser (Hz).
 pub const EQ_BANDS: [f64; 10] = [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
 
@@ -99,13 +108,15 @@ impl DspSettings {
     /// Whether any stage would change the sound.
     pub fn active(&self) -> bool {
         self.enabled
-            && ((self.eq_enabled && (self.eq_gains.iter().any(|g| g.abs() > 0.01) || self.eq_preamp.abs() > 0.01))
+            && ((self.eq_enabled && (self.eq_gains.iter().any(|g| g.abs() > NEUTRAL_EQ_DB) || self.eq_preamp.abs() > NEUTRAL_EQ_DB))
                 || self.crossfeed
-                || self.balance.abs() > 0.001
-                || (self.width - 1.0).abs() > 0.001
+                || self.balance.abs() > NEUTRAL_BALANCE
+                || (self.width - 1.0).abs() > NEUTRAL_WIDTH
                 || self.plugins.iter().any(|p| p.enabled))
     }
 
+    /// The equaliser's level change: the user's preamp, plus (with auto
+    /// preamp on) enough cut to undo the largest band boost, so it can't clip.
     pub fn preamp_db(&self) -> f64 {
         let auto = if self.eq_auto_preamp { -(self.eq_gains.iter().cloned().fold(0.0f32, f32::max)) } else { 0.0 };
         (self.eq_preamp + auto) as f64
@@ -120,6 +131,7 @@ pub struct DspShared {
 }
 
 impl DspShared {
+    /// Publish new settings; the audio thread picks them up at its next block.
     pub fn set(&self, s: DspSettings) {
         *self.settings.lock() = s;
         self.gen.fetch_add(1, Ordering::Release);
@@ -127,6 +139,7 @@ impl DspShared {
     pub fn get(&self) -> DspSettings {
         self.settings.lock().clone()
     }
+    /// Bumped on every change, so the audio thread can tell when to rebuild its filters.
     pub fn generation(&self) -> u64 {
         self.gen.load(Ordering::Acquire)
     }
@@ -148,6 +161,9 @@ struct Biquad {
 }
 
 impl Biquad {
+    /// A peaking EQ filter, from Robert Bristow-Johnson's "Audio EQ Cookbook"
+    /// (https://www.w3.org/TR/audio-eq-cookbook/). The numbers in it are the
+    /// cookbook's own, kept as written so the code can be checked against it.
     fn peaking(rate: f64, f0: f64, q: f64, gain_db: f64) -> Biquad {
         let a = 10f64.powf(gain_db / 40.0);
         let w0 = 2.0 * std::f64::consts::PI * f0 / rate;
@@ -229,12 +245,14 @@ struct Crossfeed {
 }
 
 impl Crossfeed {
+    /// Coefficients as in libbs2b by Boris Mikhaylov (http://bs2b.sourceforge.net),
+    /// whose formulas (and their numbers) are followed as written.
     fn new(rate: f64, fcut: f64, feed_db: f64) -> Crossfeed {
         let gb_lo = feed_db * -5.0 / 6.0 - 3.0;
         let gb_hi = feed_db / 6.0 - 3.0;
-        let g_lo = 10f64.powf(gb_lo / 20.0);
-        let g_hi = 1.0 - 10f64.powf(gb_hi / 20.0);
-        let fc_hi = fcut * 2f64.powf((gb_lo - 20.0 * g_hi.log10()) / 12.0);
+        let g_lo = super::db_to_gain(gb_lo);
+        let g_hi = 1.0 - super::db_to_gain(gb_hi);
+        let fc_hi = fcut * 2f64.powf((gb_lo - super::gain_to_db(g_hi)) / 12.0);
         let x = (-2.0 * std::f64::consts::PI * fcut / rate).exp();
         let (b1_lo, a0_lo) = (x, g_lo * (1.0 - x));
         let x = (-2.0 * std::f64::consts::PI * fc_hi / rate).exp();
@@ -243,6 +261,7 @@ impl Crossfeed {
     }
 
     #[inline]
+    #[allow(clippy::needless_range_loop, reason = "the index walks several per-channel arrays in step")]
     fn run(&mut self, l: f64, r: f64) -> (f64, f64) {
         let input = [l, r];
         for c in 0..2 {
@@ -313,14 +332,14 @@ impl Dsp {
                         .iter()
                         .zip(s.eq_gains.iter())
                         .filter(|(f, g)| g.abs() > 0.01 && **f < nyquist * 0.9)
-                        .map(|(f, g)| Biquad::peaking(self.rate, *f, std::f64::consts::SQRT_2, *g as f64))
+                        .map(|(f, g)| Biquad::peaking(self.rate, *f, EQ_BAND_Q, *g as f64))
                         .collect()
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        self.preamp = if s.eq_enabled { 10f64.powf(s.preamp_db() / 20.0) } else { 1.0 };
+        self.preamp = if s.eq_enabled { super::db_to_gain(s.preamp_db()) } else { 1.0 };
         self.crossfeed = (s.crossfeed && self.channels >= 2).then(|| {
             let (_, f, db) = CROSSFEED_LEVELS[s.crossfeed_level.min(CROSSFEED_LEVELS.len() - 1)];
             Crossfeed::new(self.rate, f, db)
@@ -349,6 +368,7 @@ impl Dsp {
     }
 
     /// Process interleaved samples in place (`i32` full scale).
+    #[allow(clippy::needless_range_loop, reason = "the index walks several per-channel arrays in step")]
     pub fn process(&mut self, v: &mut [i32]) {
         self.refresh();
         if !self.active {

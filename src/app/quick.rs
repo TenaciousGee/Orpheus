@@ -3,35 +3,50 @@
 
 //! The three output selector buttons at the top right of the main window.
 
+use super::copy;
 use super::*;
 use crate::audio::engine::{available_routes, list_devices_for};
-use crate::config::QuickOutput;
+use crate::config::{QuickKind, QuickOutput, QUICK_OUTPUT_SLOTS};
+use crate::online::upnp::TransportState;
 use crate::QuickOut;
+
+/// Icon names understood by `QuickOut.kind` in ui/main.slint.
+const ICON_SPEAKER: &str = "speaker";
+const ICON_NETWORK: &str = "network";
+const ICON_DAC: &str = "dac";
+const ICON_HEADPHONES: &str = "headphones";
+
+const NOT_SET: &str = "Not set";
+const NOT_FOUND_SUFFIX: &str = "(not found)";
+const DESKTOP_DEFAULT_DEVICE: &str = "Desktop default device";
+/// A paused network player is resumed at its position after switching, but
+/// not if it had barely started.
+const RESUME_AFTER_MS: u64 = 1000;
 
 impl App {
     fn quick_kind(q: &QuickOutput, renderers: &[Renderer]) -> &'static str {
-        match q.kind.as_str() {
-            "network" => {
+        match q.kind {
+            QuickKind::Network => {
                 let sonos = renderers
                     .iter()
                     .find(|r| player_matches(&q.player, &r.label()))
                     .map(|r| r.is_sonos)
                     .unwrap_or(q.player.starts_with("Sonos"));
                 if sonos {
-                    "speaker"
+                    ICON_SPEAKER
                 } else {
-                    "network"
+                    ICON_NETWORK
                 }
             }
-            _ if q.bit_perfect || q.route == "direct" => "dac",
-            _ => "headphones",
+            _ if q.bit_perfect || Route::from_key(&q.route) == Route::Direct => ICON_DAC,
+            _ => ICON_HEADPHONES,
         }
     }
 
     fn quick_is_active(&self, q: &QuickOutput) -> bool {
-        match q.kind.as_str() {
-            "network" => self.remote_name.as_deref().is_some_and(|n| player_matches(&q.player, n)),
-            "local" => {
+        match q.kind {
+            QuickKind::Network => self.remote_name.as_deref().is_some_and(|n| player_matches(&q.player, n)),
+            QuickKind::Local => {
                 let o = &self.settings.output;
                 self.remote_tx.is_none() && o.route == q.route && o.device == q.device && o.bit_perfect == q.bit_perfect
             }
@@ -62,7 +77,7 @@ impl App {
         for route in available_routes() {
             let mut devs = list_devices_for(route);
             if route != Route::Direct {
-                devs.insert(0, OutDevice { id: String::new(), name: "Desktop default device".into(), detail: String::new() });
+                devs.insert(0, OutDevice { id: String::new(), name: DESKTOP_DEFAULT_DEVICE.into(), detail: String::new() });
             }
             for d in devs {
                 if local.iter().any(|q: &QuickOutput| q.route == route.key() && q.device == d.id) {
@@ -70,7 +85,7 @@ impl App {
                 }
                 local.push(QuickOutput {
                     label: String::new(),
-                    kind: "local".into(),
+                    kind: QuickKind::Local,
                     route: route.key().to_string(),
                     device: d.id.clone(),
                     device_label: if d.id.is_empty() { String::new() } else { d.name.clone() },
@@ -80,14 +95,14 @@ impl App {
             }
         }
         let mut network: Vec<QuickOutput> =
-            self.renderers.iter().map(|r| QuickOutput { kind: "network".into(), player: r.label(), ..Default::default() }).collect();
+            self.renderers.iter().map(|r| QuickOutput { kind: QuickKind::Network, player: r.label(), ..Default::default() }).collect();
         // Keep saved choices that aren't visible right now (unplugged DAC, player asleep).
         for q in self.settings.quick_outputs.iter().filter(|q| q.is_set()) {
-            match q.kind.as_str() {
-                "local" if !local.iter().any(|c| c.route == q.route && c.device == q.device) => {
+            match q.kind {
+                QuickKind::Local if !local.iter().any(|c| c.route == q.route && c.device == q.device) => {
                     local.push(QuickOutput { label: String::new(), ..q.clone() })
                 }
-                "network" if !network.iter().any(|c| player_matches(&q.player, &c.player)) => {
+                QuickKind::Network if !network.iter().any(|c| player_matches(&q.player, &c.player)) => {
                     network.push(QuickOutput { label: String::new(), ..q.clone() })
                 }
                 _ => {}
@@ -99,22 +114,22 @@ impl App {
         all.extend(network);
 
         let present = |c: &QuickOutput| -> bool {
-            match c.kind.as_str() {
-                "local" => {
+            match c.kind {
+                QuickKind::Local => {
                     let r = Route::from_key(&c.route);
                     c.device.is_empty() || list_devices_for(r).iter().any(|d| d.id == c.device)
                 }
-                "network" => self.renderers.iter().any(|r| player_matches(&c.player, &r.label())),
+                QuickKind::Network => self.renderers.iter().any(|r| player_matches(&c.player, &r.label())),
                 _ => true,
             }
         };
         let labels: Vec<SharedString> = all
             .iter()
-            .map(|c| match c.kind.as_str() {
-                "" => ss("Not set"),
+            .map(|c| match c.kind {
+                QuickKind::Unused => ss(NOT_SET),
                 _ => {
                     let base = quick_detail(c);
-                    ss(if present(c) { base } else { format!("{base} (not found)") })
+                    ss(if present(c) { base } else { format!("{base} {NOT_FOUND_SUFFIX}") })
                 }
             })
             .collect();
@@ -122,13 +137,13 @@ impl App {
         self.ui.set_qo_local_count(local_count as i32);
 
         let slots = self.settings.quick_outputs.clone();
-        for (i, q) in slots.iter().enumerate().take(3) {
+        for (i, q) in slots.iter().enumerate().take(QUICK_OUTPUT_SLOTS) {
             let idx = if q.is_set() {
                 all.iter()
                     .position(|c| {
                         c.kind == q.kind
-                            && match q.kind.as_str() {
-                                "network" => player_matches(&q.player, &c.player),
+                            && match q.kind {
+                                QuickKind::Network => player_matches(&q.player, &c.player),
                                 _ => c.route == q.route && c.device == q.device,
                             }
                     })
@@ -182,7 +197,7 @@ impl App {
             let mut q = self.qo_candidates.get(idx.max(0) as usize).cloned().unwrap_or_default();
             if q.is_set() {
                 q.label = label.trim().to_string();
-                q.bit_perfect = q.kind == "local" && bp;
+                q.bit_perfect = q.kind == QuickKind::Local && bp;
             }
             out.push(q);
         }
@@ -198,10 +213,11 @@ impl App {
             return;
         }
         let name = if q.label.is_empty() { quick_default_label(&q) } else { q.label.clone() };
-        match q.kind.as_str() {
-            "local" => {
+        match q.kind {
+            QuickKind::Local => {
                 // Pick up where the network player was, if it was playing.
-                let resume = self.remote_tx.is_some().then(|| (self.remote_state.state == "PLAYING", self.remote_state.position_ms));
+                let resume =
+                    self.remote_tx.is_some().then(|| (self.remote_state.state == TransportState::Playing, self.remote_state.position_ms));
                 if self.remote_tx.is_some() {
                     self.disconnect_remote();
                 }
@@ -215,15 +231,15 @@ impl App {
                 self.restore_output_volume();
                 if let Some((true, pos)) = resume {
                     self.play_current();
-                    if pos > 1000 {
+                    if pos > RESUME_AFTER_MS {
                         self.seek_ms(pos);
                     }
                 }
                 self.update_volume_enabled();
                 self.queue_next_to_engine();
-                self.toast(&format!("Output: {name}"));
+                self.toast(&copy::output_selected(&name));
             }
-            "network" => {
+            QuickKind::Network => {
                 self.settings.network_player = q.player.clone();
                 match self.renderers.iter().find(|r| player_matches(&q.player, &r.label())).cloned() {
                     Some(r) => {
@@ -234,7 +250,7 @@ impl App {
                         self.update_volume_enabled();
                     }
                     None => {
-                        self.toast(&format!("Looking for {name} on the network\u{2026}"));
+                        self.toast(&copy::looking_for_player(&name));
                         if self.remote_tx.is_some() {
                             self.disconnect_remote();
                         }
@@ -266,21 +282,21 @@ pub(super) fn player_matches(saved: &str, label: &str) -> bool {
 
 /// A short button label: "Arcam rPAC", "Living Room", "PipeWire default".
 fn quick_default_label(q: &QuickOutput) -> String {
-    match q.kind.as_str() {
-        "network" => q.player.split_once(": ").map(|x| x.1).unwrap_or(&q.player).split(" + ").next().unwrap_or("").to_string(),
-        "local" if q.device_label.is_empty() => format!("{} default", Route::from_key(&q.route).short()),
-        "local" => q.device_label.clone(),
+    match q.kind {
+        QuickKind::Network => q.player.split_once(": ").map(|x| x.1).unwrap_or(&q.player).split(" + ").next().unwrap_or("").to_string(),
+        QuickKind::Local if q.device_label.is_empty() => format!("{} default", Route::from_key(&q.route).short()),
+        QuickKind::Local => q.device_label.clone(),
         _ => String::new(),
     }
 }
 
 /// The long description used in Settings and tooltips.
 fn quick_detail(q: &QuickOutput) -> String {
-    match q.kind.as_str() {
-        "network" => q.player.clone(),
-        "local" => {
+    match q.kind {
+        QuickKind::Network => q.player.clone(),
+        QuickKind::Local => {
             let r = Route::from_key(&q.route);
-            let dev = if q.device_label.is_empty() { "Desktop default device".to_string() } else { q.device_label.clone() };
+            let dev = if q.device_label.is_empty() { DESKTOP_DEFAULT_DEVICE.to_string() } else { q.device_label.clone() };
             let path = if r == Route::Direct { "Direct ALSA" } else { r.short() };
             format!("{path} \u{00B7} {dev}")
         }

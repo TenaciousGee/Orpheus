@@ -2,13 +2,19 @@
 // Copyright (C) 2026 The Orpheus contributors
 
 //! Music library database (SQLite).
+//!
+//! Writes return `Result` so callers can tell the user when one fails.
+//! Lookups used while drawing the UI return plain values; a database error
+//! there is logged (see [`logged`]) and treated as "nothing found", since
+//! there is nothing better to draw.
 
 pub mod query;
 pub mod scan;
 pub mod sources;
 pub mod tags;
 
-use crate::model::{now_unix, Track, TrackId};
+use crate::model::{Track, TrackId};
+use crate::util::now_unix_secs;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::{Path, PathBuf};
@@ -38,8 +44,20 @@ pub struct Library {
     pub conn: Connection,
 }
 
+/// Where the library database lives.
 pub fn db_path() -> PathBuf {
-    crate::config::data_dir().join("library.db")
+    crate::config::data_dir().join(crate::config::LIBRARY_DB_FILE)
+}
+
+/// A moved file must score at least this to be taken as the same song
+/// (see [`Library::find_moved`]).
+const MIN_MOVED_MATCH_SCORE: i32 = 8;
+/// Ratings run from 0 (unrated) to this many stars.
+pub const MAX_RATING_STARS: u8 = 5;
+
+/// Log a failed lookup and carry on without its result.
+fn logged<T>(what: &str, r: rusqlite::Result<T>) -> Option<T> {
+    r.map_err(|e| log::warn!("library: {what}: {e}")).ok()
 }
 
 fn row_to_track(r: &Row) -> rusqlite::Result<Track> {
@@ -82,6 +100,7 @@ fn row_to_track(r: &Row) -> rusqlite::Result<Track> {
 }
 
 impl Library {
+    /// Open (or create) a library database, upgrading its schema if needed.
     pub fn open(path: &Path) -> Result<Library> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
@@ -115,6 +134,7 @@ impl Library {
         Ok(Library { conn })
     }
 
+    /// Open the user's library. Each thread that needs one opens its own connection.
     pub fn open_default() -> Result<Library> {
         Library::open(&db_path())
     }
@@ -124,8 +144,9 @@ impl Library {
         upsert_conn(&self.conn, t)
     }
 
+    /// One track by id.
     pub fn get(&self, id: TrackId) -> Option<Track> {
-        self.conn.query_row(&format!("SELECT {COLS} FROM tracks WHERE id=?1"), [id], row_to_track).optional().ok().flatten()
+        logged("get", self.conn.query_row(&format!("SELECT {COLS} FROM tracks WHERE id=?1"), [id], row_to_track).optional()).flatten()
     }
 
     /// Look for a track that has moved: a present track with the same title
@@ -135,14 +156,15 @@ impl Library {
         let norm = |s: &str| s.trim().to_lowercase();
         let title = norm(&gone.display_title());
         let file = gone.path.file_name().map(|f| f.to_string_lossy().to_lowercase());
-        let mut stmt = self
-            .conn
-            .prepare_cached(&format!(
+        let mut stmt = logged(
+            "find_moved",
+            self.conn.prepare_cached(&format!(
                 "SELECT {COLS} FROM tracks WHERE present=1 AND id<>?1 AND (lower(trim(title))=?2 OR lower(path) LIKE ?3)"
-            ))
-            .ok()?;
+            )),
+        )?;
         let like = format!("%/{}", file.clone().unwrap_or_default());
-        let cands: Vec<Track> = stmt.query_map(params![gone.id, title, like], row_to_track).ok()?.filter_map(|r| r.ok()).collect();
+        let cands: Vec<Track> =
+            logged("find_moved", stmt.query_map(params![gone.id, title, like], row_to_track).and_then(|rows| rows.collect()))?;
         let mut best: Option<(i32, TrackId)> = None;
         for c in cands {
             let mut score = 0;
@@ -167,7 +189,7 @@ impl Library {
             if file.is_some() && c.path.file_name().map(|f| f.to_string_lossy().to_lowercase()) == file {
                 score += 3;
             }
-            if score >= 8 && best.map(|b| score > b.0).unwrap_or(true) {
+            if score >= MIN_MOVED_MATCH_SCORE && best.is_none_or(|b| score > b.0) {
                 best = Some((score, c.id));
             }
         }
@@ -175,84 +197,94 @@ impl Library {
     }
 
     /// Carry over ratings, play counts and loved status from a gone track to its new copy.
-    pub fn carry_stats(&self, from: TrackId, to: TrackId) {
-        let _ = self.conn.execute(
+    pub fn carry_stats(&self, from: TrackId, to: TrackId) -> Result<()> {
+        self.conn.execute(
             "UPDATE tracks SET rating=MAX(rating,(SELECT rating FROM tracks WHERE id=?1)),
                  play_count=play_count+(SELECT play_count FROM tracks WHERE id=?1),
                  loved=MAX(loved,(SELECT loved FROM tracks WHERE id=?1)),
                  last_played=MAX(COALESCE(last_played,0),COALESCE((SELECT last_played FROM tracks WHERE id=?1),0))
              WHERE id=?2",
             params![from, to],
-        );
+        )?;
         // Only once: the old entry keeps nothing to carry again.
-        let _ = self.conn.execute("UPDATE tracks SET play_count=0, rating=0, loved=0 WHERE id=?1", [from]);
+        self.conn.execute("UPDATE tracks SET play_count=0, rating=0, loved=0 WHERE id=?1", [from])?;
+        Ok(())
+    }
+
+    /// One `SELECT COUNT(*) ...` result; 0 (logged) if the query fails.
+    fn count_where(&self, what: &str, sql: &str, params: impl rusqlite::Params) -> u64 {
+        logged(what, self.conn.query_row(sql, params, |r| r.get::<_, i64>(0))).unwrap_or(0).max(0) as u64
     }
 
     pub fn missing_count(&self) -> u64 {
-        self.conn.query_row("SELECT COUNT(*) FROM tracks WHERE present=0", [], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64
+        self.count_where("missing_count", "SELECT COUNT(*) FROM tracks WHERE present=0", [])
     }
 
     /// How many playlists contain songs whose files have gone.
     pub fn playlists_with_missing(&self) -> usize {
-        self.conn
-            .query_row(
-                "SELECT COUNT(DISTINCT pi.playlist_id) FROM playlist_items pi JOIN tracks t ON t.id=pi.track_id WHERE t.present=0",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0) as usize
+        self.count_where(
+            "playlists_with_missing",
+            "SELECT COUNT(DISTINCT pi.playlist_id) FROM playlist_items pi JOIN tracks t ON t.id=pi.track_id WHERE t.present=0",
+            [],
+        ) as usize
     }
 
     /// Note that a file has gone (found when trying to play it).
-    pub fn mark_missing(&self, id: TrackId) {
-        let _ = self.conn.execute("UPDATE tracks SET present=0 WHERE id=?1", [id]);
+    pub fn mark_missing(&self, id: TrackId) -> Result<()> {
+        self.conn.execute("UPDATE tracks SET present=0 WHERE id=?1", [id])?;
+        Ok(())
     }
 
+    /// Tracks by id, in the order given.
     pub fn get_many(&self, ids: &[TrackId]) -> Vec<Track> {
-        let mut stmt = match self.conn.prepare_cached(&format!("SELECT {COLS} FROM tracks WHERE id=?1")) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
+        // Ids that no longer exist (deleted since) are simply left out.
+        let Some(mut stmt) = logged("get_many", self.conn.prepare_cached(&format!("SELECT {COLS} FROM tracks WHERE id=?1"))) else {
+            return Vec::new();
         };
-        ids.iter().filter_map(|id| stmt.query_row([id], row_to_track).ok()).collect()
+        ids.iter().filter_map(|id| logged("get_many", stmt.query_row([id], row_to_track).optional()).flatten()).collect()
     }
 
+    /// A track by file (and CUE index, 0 for whole files).
     pub fn find_by_path(&self, path: &Path, cue_index: u32) -> Option<Track> {
-        self.conn
-            .query_row(
-                &format!("SELECT {COLS} FROM tracks WHERE path=?1 AND cue_index=?2"),
-                params![path.to_string_lossy(), cue_index],
-                row_to_track,
-            )
-            .optional()
-            .ok()
-            .flatten()
+        logged(
+            "find_by_path",
+            self.conn
+                .query_row(
+                    &format!("SELECT {COLS} FROM tracks WHERE path=?1 AND cue_index=?2"),
+                    params![path.to_string_lossy(), cue_index],
+                    row_to_track,
+                )
+                .optional(),
+        )
+        .flatten()
     }
 
     /// Run a search query with an optional sort spec and limit.
     pub fn search(&self, q: &str, sort: &str, limit: Option<u32>) -> Result<Vec<Track>> {
-        let c = query::compile(q, now_unix());
+        let c = query::compile(q, now_unix_secs());
         let mut sql = format!("SELECT {COLS} FROM tracks WHERE {} ORDER BY {}", c.sql, query::order_by(sort));
         if let Some(l) = limit {
             sql.push_str(&format!(" LIMIT {l}"));
         }
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(c.params.iter()), row_to_track)?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Songs present under one library root (a folder, share or server).
     pub fn count_in_root(&self, root: &str) -> u64 {
-        self.conn.query_row("SELECT COUNT(*) FROM tracks WHERE present=1 AND root=?1", [root], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64
+        self.count_where("count_in_root", "SELECT COUNT(*) FROM tracks WHERE present=1 AND root=?1", [root])
     }
 
+    /// Songs present in the library.
     pub fn count(&self) -> u64 {
-        self.conn.query_row("SELECT COUNT(*) FROM tracks WHERE present=1", [], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64
+        self.count_where("count", "SELECT COUNT(*) FROM tracks WHERE present=1", [])
     }
 
     // ---- Stats -----------------------------------------------------------
 
     pub fn set_rating(&self, id: TrackId, rating: u8) -> Result<()> {
-        self.conn.execute("UPDATE tracks SET rating=?2 WHERE id=?1", params![id, rating.min(5)])?;
+        self.conn.execute("UPDATE tracks SET rating=?2 WHERE id=?1", params![id, rating.min(MAX_RATING_STARS)])?;
         Ok(())
     }
 
@@ -262,10 +294,11 @@ impl Library {
     }
 
     pub fn record_play(&self, id: TrackId) -> Result<()> {
-        self.conn.execute("UPDATE tracks SET play_count=play_count+1, last_played=?2 WHERE id=?1", params![id, now_unix()])?;
+        self.conn.execute("UPDATE tracks SET play_count=play_count+1, last_played=?2 WHERE id=?1", params![id, now_unix_secs()])?;
         Ok(())
     }
 
+    /// Store measured ReplayGain: track gain and peak, and album values when known.
     pub fn set_replaygain(&self, id: TrackId, tg: f32, tp: f32, ag: Option<f32>, ap: Option<f32>) -> Result<()> {
         self.conn.execute(
             "UPDATE tracks SET rg_track_gain=?2, rg_track_peak=?3, rg_album_gain=COALESCE(?4, rg_album_gain), rg_album_peak=COALESCE(?5, rg_album_peak) WHERE id=?1",
@@ -276,6 +309,7 @@ impl Library {
 
     // ---- Playlists -------------------------------------------------------
 
+    /// Every playlist, auto-playlists first, then by name.
     pub fn playlists(&self) -> Result<Vec<Playlist>> {
         let mut st = self.conn.prepare(
             "SELECT p.id, p.name, p.kind, p.query, p.sort, p.lim, (SELECT COUNT(*) FROM playlist_items i WHERE i.playlist_id=p.id)
@@ -299,23 +333,28 @@ impl Library {
                     count: r.get(6)?,
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         Ok(v)
     }
 
     pub fn playlist(&self, id: i64) -> Option<Playlist> {
-        self.playlists().ok()?.into_iter().find(|p| p.id == id)
+        match self.playlists() {
+            Ok(all) => all.into_iter().find(|p| p.id == id),
+            Err(e) => {
+                log::warn!("library: playlists: {e:#}");
+                None
+            }
+        }
     }
 
     pub fn create_playlist(&self, name: &str, kind: &PlaylistKind) -> Result<i64> {
         match kind {
             PlaylistKind::Static => {
-                self.conn.execute("INSERT INTO playlists(name, kind, created) VALUES(?1,'static',?2)", params![name, now_unix()])?
+                self.conn.execute("INSERT INTO playlists(name, kind, created) VALUES(?1,'static',?2)", params![name, now_unix_secs()])?
             }
             PlaylistKind::Auto { query, sort, limit } => self.conn.execute(
                 "INSERT INTO playlists(name, kind, query, sort, lim, created) VALUES(?1,'auto',?2,?3,?4,?5)",
-                params![name, query, sort, limit, now_unix()],
+                params![name, query, sort, limit, now_unix_secs()],
             )?,
         };
         Ok(self.conn.last_insert_rowid())
@@ -337,9 +376,10 @@ impl Library {
         Ok(())
     }
 
+    /// A static playlist's tracks, in order.
     pub fn playlist_track_ids(&self, id: i64) -> Result<Vec<TrackId>> {
         let mut st = self.conn.prepare("SELECT track_id FROM playlist_items WHERE playlist_id=?1 ORDER BY pos")?;
-        let v = st.query_map([id], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
+        let v = st.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(v)
     }
 
@@ -352,6 +392,7 @@ impl Library {
         }
     }
 
+    /// Add tracks to the end of a playlist.
     pub fn append_to_playlist(&mut self, id: i64, tracks: &[TrackId]) -> Result<()> {
         let tx = self.conn.transaction()?;
         let start: i64 = tx.query_row("SELECT COALESCE(MAX(pos)+1, 0) FROM playlist_items WHERE playlist_id=?1", [id], |r| r.get(0))?;
@@ -362,6 +403,7 @@ impl Library {
         Ok(())
     }
 
+    /// Replace a playlist's contents (after reordering or removing).
     pub fn set_playlist_tracks(&mut self, id: i64, tracks: &[TrackId]) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM playlist_items WHERE playlist_id=?1", [id])?;
@@ -413,7 +455,7 @@ pub fn upsert_conn(conn: &Connection, t: &Track) -> Result<TrackId> {
             t.rg_track_peak,
             t.rg_album_gain,
             t.rg_album_peak,
-            if t.added > 0 { t.added } else { now_unix() },
+            if t.added > 0 { t.added } else { now_unix_secs() },
             t.mtime,
             t.root,
         ],

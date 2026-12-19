@@ -14,6 +14,61 @@ use std::sync::Arc;
 pub const FFT_SIZE: usize = 4096;
 const HISTORY: usize = FFT_SIZE;
 
+/// The level shown for silence: below anything a 24-bit DAC can produce.
+pub const SILENCE_DB: f32 = -120.0;
+/// Amplitudes below this are treated as silence by [`to_db`].
+const SILENCE_AMPLITUDE: f32 = 1e-6;
+/// A sample this close to full scale counts as clipping.
+const CLIP_AMPLITUDE: f32 = 0.999;
+/// Rate assumed until the engine reports the real one.
+const DEFAULT_RATE_HZ: u32 = crate::audio::CD_RATE_HZ;
+
+// Default meter ballistics (the user can change the first three).
+const DEFAULT_FLOOR_DB: f32 = -90.0;
+const DEFAULT_FALLOFF_DB_PER_SEC: f32 = 60.0;
+const DEFAULT_PEAK_HOLD_SECS: f32 = 1.2;
+/// VU meters integrate over 300 ms, as the IEC 60268-17 standard sets out.
+const VU_INTEGRATION_SECS: f32 = 0.3;
+const VU_MIN_WINDOW_SAMPLES: usize = 256;
+/// Peak meter release, and how fast the held peak falls once its hold ends.
+const PEAK_RELEASE_DB_PER_SEC: f32 = 20.0;
+const PEAK_HOLD_RELEASE_DB_PER_SEC: f32 = 30.0;
+/// Spectrum band peak markers start falling halfway through the hold time.
+const BAND_PEAK_RELEASE_DB_PER_SEC: f32 = 40.0;
+const BAND_PEAK_HOLD_FRACTION: f32 = 0.5;
+
+/// Frequency span of the spectrum bars and of the spectrogram (capped at
+/// the Nyquist frequency for low sample rates).
+const SPECTRUM_LOW_HZ: f32 = 25.0;
+const SPECTRUM_HIGH_HZ: f32 = 20_000.0;
+const SPECTROGRAM_LOW_HZ: f32 = 30.0;
+const SPECTROGRAM_HIGH_HZ: f32 = 22_000.0;
+/// Spectrogram buffer size (pixels); Slint scales it to fit.
+const SPECTROGRAM_WIDTH_PX: usize = 480;
+const SPECTROGRAM_HEIGHT_PX: usize = 160;
+/// Levels from `SPECTROGRAM_FLOOR_DB` up through `SPECTROGRAM_RANGE_DB` map
+/// onto the palette, with a gamma that keeps quiet detail dark.
+const SPECTROGRAM_FLOOR_DB: f32 = -110.0;
+const SPECTROGRAM_RANGE_DB: f32 = 100.0;
+const SPECTROGRAM_GAMMA: f32 = 1.3;
+
+/// Oscilloscope: about 40 ms on screen (rate / 25), and how far back to look
+/// for a rising zero crossing to trigger on, which keeps the trace still.
+const SCOPE_WINDOWS_PER_SEC: usize = 25;
+const SCOPE_MIN_SPAN_SAMPLES: usize = 512;
+const SCOPE_TRIGGER_SEARCH_SAMPLES: usize = 512;
+
+// Radial view automatic gain: the loudest band reaches `RADIAL_RIM_FILL` of
+// the radius. The reference rises at once, falls by `RADIAL_GAIN_RELEASE`
+// per frame (several seconds), and never drops below `RADIAL_GAIN_FLOOR`,
+// so silence and hiss aren't blown up to fill the circle.
+const RADIAL_RIM_FILL: f32 = 0.94;
+const RADIAL_GAIN_RELEASE: f32 = 0.996;
+const RADIAL_GAIN_FLOOR: f32 = 0.4;
+const RADIAL_GAIN_START: f32 = 0.6;
+/// How many of the lowest bands drive the hub's swell.
+const RADIAL_BASS_BANDS: usize = 4;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Palette {
     Gold,
@@ -25,6 +80,7 @@ pub enum Palette {
 }
 
 impl Palette {
+    /// The palette for a settings name; unknown names get the default (gold).
     pub fn from_name(s: &str) -> Palette {
         match s {
             "ice" => Palette::Ice,
@@ -52,8 +108,8 @@ impl Palette {
         for w in stops.windows(2) {
             if t >= w[0].0 && t <= w[1].0 {
                 let k = (t - w[0].0) / (w[1].0 - w[0].0);
-                for i in 0..3 {
-                    c[i] = w[0].1[i] + (w[1].1[i] - w[0].1[i]) * k;
+                for (i, ch) in c.iter_mut().enumerate() {
+                    *ch = w[0].1[i] + (w[1].1[i] - w[0].1[i]) * k;
                 }
             }
         }
@@ -98,12 +154,13 @@ pub struct Analyser {
 }
 
 impl Analyser {
+    /// An analyser with `bands` spectrum bars, silent until fed.
     pub fn new(bands: usize) -> Analyser {
         let fft = FftPlanner::new().plan_fft_forward(FFT_SIZE);
         let window = (0..FFT_SIZE).map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (FFT_SIZE - 1) as f32).cos()).collect();
-        let (w, h) = (480, 160);
+        let (w, h) = (SPECTROGRAM_WIDTH_PX, SPECTROGRAM_HEIGHT_PX);
         Analyser {
-            rate: 44_100,
+            rate: DEFAULT_RATE_HZ,
             left: vec![0.0; HISTORY],
             right: vec![0.0; HISTORY],
             write: 0,
@@ -111,36 +168,38 @@ impl Analyser {
             fft,
             window,
             scratch: vec![Complex::default(); FFT_SIZE],
-            mags_db: vec![-120.0; FFT_SIZE / 2],
-            bands: vec![-120.0; bands],
-            band_peaks: vec![-120.0; bands],
+            mags_db: vec![SILENCE_DB; FFT_SIZE / 2],
+            bands: vec![SILENCE_DB; bands],
+            band_peaks: vec![SILENCE_DB; bands],
             band_peak_age: vec![0.0; bands],
-            min_db: -90.0,
-            falloff_db_s: 60.0,
-            peak_hold_s: 1.2,
-            peak_db: [-120.0; 2],
-            peak_hold_db: [-120.0; 2],
+            min_db: DEFAULT_FLOOR_DB,
+            falloff_db_s: DEFAULT_FALLOFF_DB_PER_SEC,
+            peak_hold_s: DEFAULT_PEAK_HOLD_SECS,
+            peak_db: [SILENCE_DB; 2],
+            peak_hold_db: [SILENCE_DB; 2],
             peak_hold_age: [0.0; 2],
-            vu_db: [-120.0; 2],
+            vu_db: [SILENCE_DB; 2],
             clipped: [false; 2],
             spec_w: w,
             spec_h: h,
             spectrogram: vec![0; w * h * 4],
             spec_col: 0,
             palette: Palette::Gold,
-            radial_ref: 0.6,
+            radial_ref: RADIAL_GAIN_START,
         }
     }
 
+    /// Change the number of spectrum bars (their levels restart from silence).
     pub fn set_bands(&mut self, n: usize) {
         if n != self.bands.len() && n > 0 {
-            self.bands = vec![-120.0; n];
-            self.band_peaks = vec![-120.0; n];
+            self.bands = vec![SILENCE_DB; n];
+            self.band_peaks = vec![SILENCE_DB; n];
             self.band_peak_age = vec![0.0; n];
         }
     }
 
     /// Feed interleaved stereo samples.
+    #[allow(clippy::needless_range_loop, reason = "the index walks several per-channel arrays in step")]
     pub fn feed(&mut self, interleaved: &[f32]) {
         let mut frame_peak = [0.0f32; 2];
         for fr in interleaved.chunks_exact(2) {
@@ -156,7 +215,7 @@ impl Analyser {
             if db > self.peak_db[c] {
                 self.peak_db[c] = db;
             }
-            if frame_peak[c] >= 0.999 {
+            if frame_peak[c] >= CLIP_AMPLITUDE {
                 self.clipped[c] = true;
             }
         }
@@ -168,7 +227,7 @@ impl Analyser {
         self.fresh = 0;
 
         // VU: RMS over the last ~300 ms with exponential smoothing.
-        let win = ((self.rate as f32 * 0.3) as usize).clamp(256, HISTORY);
+        let win = ((self.rate as f32 * VU_INTEGRATION_SECS) as usize).clamp(VU_MIN_WINDOW_SAMPLES, HISTORY);
         for c in 0..2 {
             let buf = if c == 0 { &self.left } else { &self.right };
             let mut acc = 0.0f64;
@@ -176,19 +235,19 @@ impl Analyser {
                 let s = buf[(self.write + HISTORY - 1 - i) % HISTORY] as f64;
                 acc += s * s;
             }
-            let rms_db = if n_new == 0 && paused { -120.0 } else { to_db((acc / win as f64).sqrt() as f32 * std::f32::consts::SQRT_2) };
-            let k = (dt / 0.3).min(1.0);
+            // RMS of a sine is peak / sqrt(2); scale so a full-scale sine reads 0 dB.
+            let rms_db = if n_new == 0 && paused { SILENCE_DB } else { to_db((acc / win as f64).sqrt() as f32 * std::f32::consts::SQRT_2) };
+            let k = (dt / VU_INTEGRATION_SECS).min(1.0);
             self.vu_db[c] += (rms_db - self.vu_db[c]) * k;
 
-            // Peak release 20 dB/s, hold.
-            self.peak_db[c] = (self.peak_db[c] - 20.0 * dt).max(-120.0);
+            self.peak_db[c] = (self.peak_db[c] - PEAK_RELEASE_DB_PER_SEC * dt).max(SILENCE_DB);
             if self.peak_db[c] >= self.peak_hold_db[c] {
                 self.peak_hold_db[c] = self.peak_db[c];
                 self.peak_hold_age[c] = 0.0;
             } else {
                 self.peak_hold_age[c] += dt;
                 if self.peak_hold_age[c] > self.peak_hold_s {
-                    self.peak_hold_db[c] = (self.peak_hold_db[c] - 30.0 * dt).max(self.peak_db[c]);
+                    self.peak_hold_db[c] = (self.peak_hold_db[c] - PEAK_HOLD_RELEASE_DB_PER_SEC * dt).max(self.peak_db[c]);
                 }
             }
         }
@@ -216,14 +275,14 @@ impl Analyser {
 
         let n = self.bands.len();
         let nyq = self.rate as f32 / 2.0;
-        let (f_lo, f_hi) = (25.0f32, nyq.min(20_000.0));
+        let (f_lo, f_hi) = (SPECTRUM_LOW_HZ, nyq.min(SPECTRUM_HIGH_HZ));
         let bin_hz = self.rate as f32 / FFT_SIZE as f32;
         for b in 0..n {
             let lo = f_lo * (f_hi / f_lo).powf(b as f32 / n as f32);
             let hi = f_lo * (f_hi / f_lo).powf((b + 1) as f32 / n as f32);
             let i0 = ((lo / bin_hz) as usize).clamp(1, self.mags_db.len() - 1);
             let i1 = ((hi / bin_hz).ceil() as usize).clamp(i0 + 1, self.mags_db.len());
-            let v = self.mags_db[i0..i1].iter().copied().fold(-120.0f32, f32::max);
+            let v = self.mags_db[i0..i1].iter().copied().fold(SILENCE_DB, f32::max);
             let cur = &mut self.bands[b];
             *cur = if v > *cur { v } else { (*cur - self.falloff_db_s * dt).max(v).max(self.min_db) };
             if *cur >= self.band_peaks[b] {
@@ -238,8 +297,8 @@ impl Analyser {
     fn decay_band_peaks(&mut self, dt: f32) {
         for (p, age) in self.band_peaks.iter_mut().zip(self.band_peak_age.iter_mut()) {
             *age += dt;
-            if *age > self.peak_hold_s * 0.5 {
-                *p = (*p - 40.0 * dt).max(self.min_db);
+            if *age > self.peak_hold_s * BAND_PEAK_HOLD_FRACTION {
+                *p = (*p - BAND_PEAK_RELEASE_DB_PER_SEC * dt).max(self.min_db);
             }
         }
     }
@@ -249,6 +308,7 @@ impl Analyser {
         ((self.bands[i] - self.min_db) / -self.min_db).clamp(0.0, 1.0)
     }
 
+    /// A band's held peak, scaled 0..1 between the floor and 0 dB.
     pub fn band_peak_level(&self, i: usize) -> f32 {
         ((self.band_peaks[i] - self.min_db) / -self.min_db).clamp(0.0, 1.0)
     }
@@ -266,13 +326,13 @@ impl Analyser {
         let x = self.spec_col;
         let nyq = self.rate as f32 / 2.0;
         let bin_hz = self.rate as f32 / FFT_SIZE as f32;
-        let (f_lo, f_hi) = (30.0f32, nyq.min(22_000.0));
+        let (f_lo, f_hi) = (SPECTROGRAM_LOW_HZ, nyq.min(SPECTROGRAM_HIGH_HZ));
         for y in 0..h {
             let t = 1.0 - y as f32 / (h - 1) as f32;
             let f = f_lo * (f_hi / f_lo).powf(t);
             let bin = ((f / bin_hz) as usize).clamp(1, self.mags_db.len() - 1);
-            let v = ((self.mags_db[bin] + 110.0) / 100.0).clamp(0.0, 1.0);
-            let px = self.palette.map(v.powf(1.3));
+            let v = ((self.mags_db[bin] - SPECTROGRAM_FLOOR_DB) / SPECTROGRAM_RANGE_DB).clamp(0.0, 1.0);
+            let px = self.palette.map(v.powf(SPECTROGRAM_GAMMA));
             let o = (y * w + x) * 4;
             self.spectrogram[o..o + 4].copy_from_slice(&px);
         }
@@ -294,7 +354,6 @@ impl Analyser {
         (w, h, out)
     }
 
-    /// Oscilloscope: left channel gold, right channel dimmer, overlaid.
     /// The radial spectrum: one spoke per band, mirrored left and right with
     /// the bass at the top. Each spoke is a wedge, so it starts as a point
     /// near the centre and widens outwards (a sense of perspective), reaching
@@ -317,18 +376,17 @@ impl Analyser {
         };
         let mut levels: Vec<f32> = (0..n).map(|i| shape(i, self.band_level(i))).collect();
         let mut peaks: Vec<f32> = (0..n).map(|i| shape(i, self.band_peak_level(i))).collect();
-        // Automatic gain: the loudest recent band reaches near the rim. It
-        // rises at once and relaxes over several seconds, with a floor so
-        // silence and hiss aren't blown up to fill the circle.
+        // Automatic gain (see the RADIAL_* constants).
         let loudest = levels.iter().cloned().fold(0.0f32, f32::max);
-        self.radial_ref = loudest.max(self.radial_ref * 0.996).max(0.4);
-        let gain = 0.94 / self.radial_ref;
+        self.radial_ref = loudest.max(self.radial_ref * RADIAL_GAIN_RELEASE).max(RADIAL_GAIN_FLOOR);
+        let gain = RADIAL_RIM_FILL / self.radial_ref;
         for v in levels.iter_mut().chain(peaks.iter_mut()) {
             *v = (*v * gain).min(1.0);
         }
         let c = (s as f32 - 1.0) / 2.0;
         let rmax = s as f32 / 2.0 - 1.5;
-        let bass = levels.iter().take(4.min(n)).sum::<f32>() / 4.min(n) as f32;
+        let bass_bands = RADIAL_BASS_BANDS.min(n);
+        let bass = levels.iter().take(bass_bands).sum::<f32>() / bass_bands as f32;
         let r0 = rmax * (0.07 + 0.06 * bass);
         let span = rmax - r0;
         let half_width = 0.4f32; // of each band's slot
@@ -398,6 +456,7 @@ impl Analyser {
         img
     }
 
+    /// Oscilloscope: left and right channels overlaid, the right dimmer.
     pub fn render_scope(&self, w: usize, h: usize) -> Vec<u8> {
         let mut img = vec![0u8; w * h * 4];
         // Trace colours come from the palette, so the scope matches the spectrogram.
@@ -410,12 +469,12 @@ impl Analyser {
         for x in 0..w {
             put(&mut img, w, x, h / 2, centre);
         }
-        // ~40 ms window, leaving room in the history for the trigger search.
-        let span = (self.rate as usize / 25).clamp(512, HISTORY - 1024);
+        // Leave room in the history for the trigger search.
+        let span = (self.rate as usize / SCOPE_WINDOWS_PER_SEC).clamp(SCOPE_MIN_SPAN_SAMPLES, HISTORY - 2 * SCOPE_TRIGGER_SEARCH_SAMPLES);
         // Trigger on a rising zero crossing for a stable picture.
-        let start_base = (self.write + 2 * HISTORY - span - 512) % HISTORY;
+        let start_base = (self.write + 2 * HISTORY - span - SCOPE_TRIGGER_SEARCH_SAMPLES) % HISTORY;
         let mut trig = 0;
-        for i in 0..512 {
+        for i in 0..SCOPE_TRIGGER_SEARCH_SAMPLES {
             let a = self.left[(start_base + i) % HISTORY];
             let b = self.left[(start_base + i + 1) % HISTORY];
             if a <= 0.0 && b > 0.0 {
@@ -451,11 +510,12 @@ fn put(img: &mut [u8], w: usize, x: usize, y: usize, c: [u8; 4]) {
     }
 }
 
+/// Amplitude (1.0 = full scale) to dBFS, with silence pinned to [`SILENCE_DB`].
 pub fn to_db(x: f32) -> f32 {
-    if x <= 1e-6 {
-        -120.0
+    if x <= SILENCE_AMPLITUDE {
+        SILENCE_DB
     } else {
-        20.0 * x.log10()
+        crate::audio::gain_to_db(f64::from(x)) as f32
     }
 }
 

@@ -28,9 +28,18 @@ const PAGE: u32 = 200;
 /// Safety limit for the browse walk.
 const MAX_CONTAINERS: usize = 60_000;
 
+/// Library roots of media servers start with this, followed by the server's UDN.
+const ROOT_SCHEME: &str = "dlna://";
+const UDN_PREFIX: &str = "uuid:";
+
 /// Library root for a server.
 pub fn root_for(udn: &str) -> String {
-    format!("dlna://{}", udn.trim_start_matches("uuid:"))
+    format!("{ROOT_SCHEME}{}", udn.trim_start_matches(UDN_PREFIX))
+}
+
+/// The server UDN in a library root made by [`root_for`].
+pub fn udn_of(root: &str) -> &str {
+    root.trim_start_matches(ROOT_SCHEME)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -46,6 +55,7 @@ pub struct MediaServerInfo {
 }
 
 impl MediaServerInfo {
+    /// This server's library root.
     pub fn root(&self) -> String {
         root_for(&self.udn)
     }
@@ -75,9 +85,9 @@ impl MediaServerInfo {
         // Otherwise the name the owner gave it ("Attic NAS"), kept short.
         let name = self.name.split([':', '(']).next().map(str::trim).unwrap_or("");
         if name.is_empty() {
-            "DLNA".into()
-        } else if name.chars().count() > 16 {
-            name.chars().take(15).collect::<String>() + "\u{2026}"
+            GENERIC_BADGE.into()
+        } else if name.chars().count() > MAX_BADGE_CHARS {
+            name.chars().take(MAX_BADGE_CHARS - 1).collect::<String>() + "\u{2026}"
         } else {
             name.to_string()
         }
@@ -86,7 +96,18 @@ impl MediaServerInfo {
 
 /// Well-known media server ports and description paths, for networks where
 /// SSDP replies don't get through (firewalls, Wi-Fi isolation, VPNs).
-const KNOWN: &[(u16, &str)] = &[(32469, "/DeviceDescription.xml"), (8200, "/rootDesc.xml")];
+const KNOWN: &[(u16, &str)] = &[(PLEX_DLNA_PORT, "/DeviceDescription.xml"), (MINIDLNA_PORT, "/rootDesc.xml")];
+const PLEX_DLNA_PORT: u16 = 32469;
+const MINIDLNA_PORT: u16 = 8200;
+/// Other servers' usual description paths, tried for "host:port" addresses.
+const OTHER_DESCRIPTION_PATHS: &[&str] = &["/description.xml", "/desc.xml", "/dlna/description.xml"];
+const DESCRIBE_TIMEOUT_SECS: u64 = 4;
+/// Looking for a server that moved: long enough for slow replies.
+const LOCATE_WAIT_MS: u64 = 2500;
+/// Badges stay short; longer names are cut with an ellipsis.
+const MAX_BADGE_CHARS: usize = 16;
+/// The badge when a server gives no usable name.
+pub const GENERIC_BADGE: &str = "DLNA";
 
 /// Find media servers on the network: SSDP, plus a scan of the local
 /// network for Plex's and MiniDLNA's DLNA ports.
@@ -112,7 +133,7 @@ pub fn discover(wait: Duration) -> Vec<MediaServerInfo> {
 /// Read a server's description: from its description URL, or from an
 /// address typed by the user ("192.168.1.20:32469" or a full URL).
 pub fn describe(location: &str) -> Result<MediaServerInfo> {
-    let xml = ureq::get(location).timeout(Duration::from_secs(4)).call()?.into_string()?;
+    let xml = crate::net::lan().get(location).timeout(Duration::from_secs(DESCRIBE_TIMEOUT_SECS)).call()?.into_string()?;
     let base = url::Url::parse(location)?;
     // Use the MediaServer device's block if the description holds several devices.
     let dev = xml.find("device:MediaServer:").map(|i| &xml[xml[..i].rfind("<device>").unwrap_or(0)..]).unwrap_or(&xml);
@@ -160,7 +181,7 @@ pub fn probe(addr: &str) -> Result<MediaServerInfo> {
         }
     }
     if has_port {
-        for p in ["/description.xml", "/desc.xml", "/dlna/description.xml"] {
+        for p in OTHER_DESCRIPTION_PATHS {
             tries.push(format!("http://{host}{p}"));
         }
     }
@@ -183,7 +204,7 @@ pub fn locate(udn: &str, last_location: &str) -> Option<MediaServerInfo> {
             }
         }
     }
-    discover(Duration::from_millis(2500)).into_iter().find(|s| root_for(&s.udn) == root_for(udn))
+    discover(Duration::from_millis(LOCATE_WAIT_MS)).into_iter().find(|s| root_for(&s.udn) == root_for(udn))
 }
 
 // ----------------------------------------------------------------------------
@@ -220,16 +241,24 @@ pub struct Container {
     pub class: String,
 }
 
-fn parse_duration(s: &str) -> u64 {
-    // H+:MM:SS[.F+]
-    let mut parts = s.trim().split(':').rev();
-    let sec: f64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
-    let min: u64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let hr: u64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-    (hr * 3600 + min * 60) * 1000 + (sec * 1000.0) as u64
+/// One `<res>` element of an item: a way to fetch it.
+#[derive(Debug, Default)]
+struct Resource {
+    /// `protocol:network:mime:extras`, e.g. `http-get:*:audio/flac:DLNA.ORG_CI=0`.
+    protocol_info: String,
+    attrs: HashMap<String, String>,
+    url: String,
 }
 
-/// Parse a DIDL-Lite document into containers and audio items.
+/// Items default to stereo when the server doesn't say.
+const DEFAULT_CHANNELS: u16 = 2;
+/// DLNA gives bitrate in bytes per second; Orpheus shows kbit/s.
+const BITS_PER_BYTE: u32 = 8;
+const BITS_PER_KILOBIT: u32 = 1_000;
+
+/// Parse a DIDL-Lite document (the reply to a ContentDirectory Browse) into
+/// containers and playable audio items. A malformed document is logged and
+/// whatever was read before the fault is returned.
 pub fn parse_didl(xml: &str) -> (Vec<Container>, Vec<Item>) {
     use quick_xml::events::Event;
     let mut r = quick_xml::Reader::from_str(xml);
@@ -240,40 +269,36 @@ pub fn parse_didl(xml: &str) -> (Vec<Container>, Vec<Item>) {
     let mut cur_cont: Option<Container> = None;
     let mut field = String::new();
     let mut field_role = String::new();
-    // (protocolInfo, attributes, url) for each <res>.
-    let mut res: Vec<(String, HashMap<String, String>, String)> = Vec::new();
-    let attrs = |e: &quick_xml::events::BytesStart| -> HashMap<String, String> {
-        e.attributes()
-            .flatten()
-            .map(|a| {
-                let k = String::from_utf8_lossy(a.key.local_name().as_ref()).into_owned();
-                let v = a.unescape_value().map(|v| v.into_owned()).unwrap_or_default();
-                (k, v)
-            })
-            .collect()
-    };
+    let mut res: Vec<Resource> = Vec::new();
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let a = attrs(&e);
+                let a = xml_attrs(&e);
+                field_role = a.get("role").map(|r| r.to_lowercase()).unwrap_or_default();
                 match name.as_str() {
                     "item" => {
-                        cur_item = Some(Item { is_ref: a.contains_key("refID"), channels: 2, ..Default::default() });
+                        cur_item = Some(Item { is_ref: a.contains_key("refID"), channels: DEFAULT_CHANNELS, ..Default::default() });
                         res.clear();
                     }
                     "container" => cur_cont = Some(Container { id: a.get("id").cloned().unwrap_or_default(), ..Default::default() }),
-                    "res" => res.push((a.get("protocolInfo").cloned().unwrap_or_default(), a, String::new())),
+                    "res" => res.push(Resource {
+                        protocol_info: a.get("protocolInfo").cloned().unwrap_or_default(),
+                        attrs: a,
+                        url: String::new(),
+                    }),
                     _ => {}
                 }
                 field = name;
-                field_role = String::new();
-                if let Some(role) = attrs(&e).get("role") {
-                    field_role = role.to_lowercase();
-                }
             }
             Ok(Event::Text(t)) => {
-                let v = t.unescape().map(|v| v.into_owned()).unwrap_or_default();
+                let v = match t.unescape() {
+                    Ok(v) => v.into_owned(),
+                    Err(e) => {
+                        log::debug!("DIDL: bad text in <{field}>: {e}");
+                        continue;
+                    }
+                };
                 if let Some(c) = cur_cont.as_mut().filter(|_| cur_item.is_none()) {
                     match field.as_str() {
                         "dc:title" => c.title = v,
@@ -281,69 +306,94 @@ pub fn parse_didl(xml: &str) -> (Vec<Container>, Vec<Item>) {
                         _ => {}
                     }
                 } else if let Some(it) = cur_item.as_mut() {
-                    match field.as_str() {
-                        "dc:title" => it.title = v,
-                        "upnp:class" => it.class = v,
-                        "dc:creator" if it.artist.is_empty() => it.artist = v,
-                        "upnp:artist" => match field_role.as_str() {
-                            "albumartist" => it.album_artist = v,
-                            "" | "performer" => it.artist = v,
-                            _ if it.artist.is_empty() => it.artist = v,
-                            _ => {}
-                        },
-                        "upnp:album" => it.album = v,
-                        "upnp:genre" if it.genre.is_empty() => it.genre = v,
-                        "upnp:originalTrackNumber" => it.track_no = v.trim().parse().ok(),
-                        "upnp:originalDiscNumber" => it.disc_no = v.trim().parse().ok(),
-                        "dc:date" => it.year = v.get(..4).and_then(|y| y.parse().ok()),
-                        "upnp:albumArtURI" if it.art.is_none() => it.art = Some(v.trim().to_string()),
-                        "res" => {
-                            if let Some(last) = res.last_mut() {
-                                last.2 = v.trim().to_string();
-                            }
+                    if field == "res" {
+                        if let Some(last) = res.last_mut() {
+                            last.url = v.trim().to_string();
                         }
-                        _ => {}
+                    } else {
+                        set_item_field(it, &field, &field_role, v);
                     }
                 }
             }
             Ok(Event::End(e)) => {
                 match e.name().as_ref() {
                     b"item" => {
-                        if let Some(mut it) = cur_item.take() {
-                            // The original file, not a transcode (DLNA.ORG_CI=1 marks a converted copy).
-                            let pick = res
-                                .iter()
-                                .filter(|(pi, _, u)| !u.is_empty() && pi.contains("audio/"))
-                                .min_by_key(|(pi, _, _)| pi.contains("DLNA.ORG_CI=1"));
-                            if let Some((pi, a, u)) = pick {
-                                it.url = u.clone();
-                                it.mime = pi.split(':').nth(2).unwrap_or("").to_lowercase();
-                                it.size = a.get("size").and_then(|v| v.parse().ok());
-                                it.duration_ms = a.get("duration").map(|d| parse_duration(d)).unwrap_or(0);
-                                it.rate = a.get("sampleFrequency").and_then(|v| v.parse().ok()).unwrap_or(0);
-                                it.bits = a.get("bitsPerSample").and_then(|v| v.parse().ok());
-                                it.channels = a.get("nrAudioChannels").and_then(|v| v.parse().ok()).unwrap_or(2);
-                                it.bitrate = a.get("bitrate").and_then(|v| v.parse::<u32>().ok()).map(|b| b * 8 / 1000);
-                            }
-                            if !it.url.is_empty() && (it.class.starts_with("object.item.audioItem") || it.mime.starts_with("audio/")) {
-                                items.push(it);
-                            }
+                        if let Some(it) = cur_item.take().and_then(|it| finish_item(it, &res)) {
+                            items.push(it);
                         }
                     }
-                    b"container" => {
-                        if let Some(c) = cur_cont.take() {
-                            containers.push(c);
-                        }
-                    }
+                    b"container" => containers.extend(cur_cont.take()),
                     _ => {}
                 }
                 field.clear();
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                log::warn!("DIDL: stopped reading at byte {}: {e}", r.buffer_position());
+                break;
+            }
             _ => {}
         }
     }
     (containers, items)
+}
+
+/// An element's attributes by local name (namespace prefixes dropped).
+fn xml_attrs(e: &quick_xml::events::BytesStart) -> HashMap<String, String> {
+    e.attributes()
+        .flatten()
+        .map(|a| {
+            let k = String::from_utf8_lossy(a.key.local_name().as_ref()).into_owned();
+            let v = a.unescape_value().map(|v| v.into_owned()).unwrap_or_default();
+            (k, v)
+        })
+        .collect()
+}
+
+/// Store one DIDL metadata element (`dc:title`, `upnp:artist`...) on an item.
+fn set_item_field(it: &mut Item, field: &str, role: &str, v: String) {
+    match field {
+        "dc:title" => it.title = v,
+        "upnp:class" => it.class = v,
+        "dc:creator" if it.artist.is_empty() => it.artist = v,
+        "upnp:artist" => match role {
+            "albumartist" => it.album_artist = v,
+            "" | "performer" => it.artist = v,
+            _ if it.artist.is_empty() => it.artist = v,
+            _ => {}
+        },
+        "upnp:album" => it.album = v,
+        "upnp:genre" if it.genre.is_empty() => it.genre = v,
+        "upnp:originalTrackNumber" => it.track_no = v.trim().parse().ok(),
+        "upnp:originalDiscNumber" => it.disc_no = v.trim().parse().ok(),
+        // Dates are ISO 8601; the year is the first four characters.
+        "dc:date" => it.year = v.get(..4).and_then(|y| y.parse().ok()),
+        "upnp:albumArtURI" if it.art.is_none() => it.art = Some(v.trim().to_string()),
+        _ => {}
+    }
+}
+
+/// Choose how to fetch an item and fill in its stream details. Returns
+/// `None` for anything that isn't playable audio.
+fn finish_item(mut it: Item, res: &[Resource]) -> Option<Item> {
+    // The original file, not a transcode (DLNA.ORG_CI=1 marks a converted copy).
+    let pick = res
+        .iter()
+        .filter(|r| !r.url.is_empty() && r.protocol_info.contains("audio/"))
+        .min_by_key(|r| r.protocol_info.contains("DLNA.ORG_CI=1"));
+    if let Some(r) = pick {
+        let a = &r.attrs;
+        it.url = r.url.clone();
+        it.mime = r.protocol_info.split(':').nth(2).unwrap_or("").to_lowercase();
+        it.size = a.get("size").and_then(|v| v.parse().ok());
+        it.duration_ms = a.get("duration").and_then(|d| crate::util::parse_hms_ms(d)).unwrap_or(0);
+        it.rate = a.get("sampleFrequency").and_then(|v| v.parse().ok()).unwrap_or(0);
+        it.bits = a.get("bitsPerSample").and_then(|v| v.parse().ok());
+        it.channels = a.get("nrAudioChannels").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_CHANNELS);
+        it.bitrate = a.get("bitrate").and_then(|v| v.parse::<u32>().ok()).map(|b| b * BITS_PER_BYTE / BITS_PER_KILOBIT);
+    }
+    let is_audio = it.class.starts_with("object.item.audioItem") || it.mime.starts_with("audio/");
+    (!it.url.is_empty() && is_audio).then_some(it)
 }
 
 fn codec_of(it: &Item) -> String {
@@ -380,6 +430,7 @@ fn codec_of(it: &Item) -> String {
 }
 
 impl Item {
+    /// The library track for this item.
     pub fn to_track(&self, root: &str) -> Track {
         let codec = codec_of(self);
         let lossy = matches!(codec.as_str(), "mp3" | "aac" | "vorbis" | "opus" | "wma");
@@ -631,7 +682,9 @@ pub fn sync(lib: &mut Library, server: &MediaServerInfo, progress: &mut dyn FnMu
     for (it, t) in items.iter().zip(&tracks) {
         if let Some(art) = &it.art {
             if done.insert((t.group_artist().to_lowercase(), t.album.to_lowercase())) {
-                super::artwork::cache_remote(t.group_artist(), &t.album, art);
+                if let Err(e) = super::artwork::cache_remote(t.group_artist(), &t.album, art) {
+                    log::info!("{}: cover for {}: {e:#}", server.name, t.album);
+                }
             }
         }
     }
@@ -639,8 +692,9 @@ pub fn sync(lib: &mut Library, server: &MediaServerInfo, progress: &mut dyn FnMu
 }
 
 /// Hide a server's songs while it can't be reached.
-pub fn mark_offline(lib: &Library, root: &str) {
-    let _ = lib.conn.execute("UPDATE tracks SET present=0 WHERE root=?1", [root]);
+pub fn mark_offline(lib: &Library, root: &str) -> anyhow::Result<()> {
+    lib.conn.execute("UPDATE tracks SET present=0 WHERE root=?1", [root])?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -726,7 +780,6 @@ mod tests {
             Container { id: "2".into(), title: "Albums".into(), ..Default::default() },
         ];
         assert_eq!(preferred_view(&v).unwrap()[0].id, "2");
-        assert_eq!(parse_duration("1:02:03.250"), 3_723_250);
         assert_eq!(origin("http://10.0.0.5:32469/a/b.flac").unwrap(), "http://10.0.0.5:32469");
     }
 }

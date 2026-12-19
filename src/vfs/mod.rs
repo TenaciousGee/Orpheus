@@ -23,6 +23,7 @@ pub enum Kind {
     Smb,
 }
 
+/// Which kind of location a path is: local, HTTP(S) or SMB.
 pub fn kind(p: &Path) -> Kind {
     let s = p.as_os_str().as_encoded_bytes();
     if s.starts_with(b"smb://") {
@@ -34,6 +35,7 @@ pub fn kind(p: &Path) -> Kind {
     }
 }
 
+/// Is the file on the network (slow to read, may be unavailable)?
 pub fn is_remote(p: &Path) -> bool {
     kind(p) != Kind::Local
 }
@@ -60,6 +62,7 @@ impl Media {
     }
 }
 
+/// Open any supported location for reading and seeking.
 pub fn open(p: &Path) -> io::Result<Media> {
     match kind(p) {
         Kind::Local => {
@@ -101,15 +104,21 @@ impl symphonia::core::io::MediaSource for Media {
     }
 }
 
+/// `read` is for small files: cue sheets, lyrics, cover images. Anything
+/// bigger is refused rather than pulled across the network whole.
+const MAX_SMALL_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Tag reading over the network: one round trip covers most tag blocks.
+const TAG_READ_BUFFER_BYTES: usize = 64 * 1024;
+
 /// Read a whole (small) file: cue sheets, lyrics, cover images.
 pub fn read(p: &Path) -> io::Result<Vec<u8>> {
     match kind(p) {
         Kind::Local => std::fs::read(p),
-        Kind::Http => http::get_bytes(&text(p), 32 * 1024 * 1024),
+        Kind::Http => http::get_bytes(&text(p), MAX_SMALL_FILE_BYTES),
         Kind::Smb => {
             let mut f = smb::SmbFile::open(&text(p))?;
-            if f.len() > 64 * 1024 * 1024 {
-                return Err(io::Error::other("file too large"));
+            if f.len() > MAX_SMALL_FILE_BYTES {
+                return Err(io::Error::other(format!("{} is too large to read whole", p.display())));
             }
             let mut v = Vec::with_capacity(f.len() as usize);
             f.read_to_end(&mut v)?;
@@ -190,10 +199,9 @@ pub fn read_tags(p: &Path) -> anyhow::Result<lofty::file::TaggedFile> {
     if kind(p) == Kind::Local {
         return Ok(lofty::read_from_path(p)?);
     }
-    let reader = io::BufReader::with_capacity(64 * 1024, open(p)?);
-    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let reader = io::BufReader::with_capacity(TAG_READ_BUFFER_BYTES, open(p)?);
     let probe = lofty::probe::Probe::new(reader);
-    let probe = match lofty::file::FileType::from_ext(ext) {
+    let probe = match lofty::file::FileType::from_ext(crate::util::extension_lower(p)) {
         Some(ft) => probe.set_file_type(ft),
         None => probe.guess_file_type()?,
     };
@@ -236,36 +244,13 @@ mod proxy {
 
     fn serve(req: tiny_http::Request) -> io::Result<()> {
         let id: Option<u64> = req.url().trim_start_matches("/f/").split(['.', '/']).next().and_then(|s| s.parse().ok());
-        let path = id.and_then(|id| proxy()?.files.lock().get(&id).cloned());
-        let Some(path) = path else { return req.respond(tiny_http::Response::empty(404)) };
-        let mut f = open(&path)?;
-        let len = f.len().unwrap_or(0);
-        let range = req
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv("Range"))
-            .and_then(|h| h.value.as_str().strip_prefix("bytes=").map(str::to_string))
-            .and_then(|r| {
-                let (a, b) = r.split_once('-')?;
-                let a: u64 = a.trim().parse().ok()?;
-                let b: u64 = b.trim().parse().unwrap_or(len.saturating_sub(1));
-                (a < len).then_some((a, b.min(len - 1)))
-            });
-        let hdr = |k: &str, v: &str| tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap();
-        match range {
-            Some((a, b)) => {
-                f.seek(SeekFrom::Start(a))?;
-                let n = b - a + 1;
-                let headers = vec![hdr("Accept-Ranges", "bytes"), hdr("Content-Range", &format!("bytes {a}-{b}/{len}"))];
-                req.respond(tiny_http::Response::new(tiny_http::StatusCode(206), headers, f.take(n), Some(n as usize), None))
-            }
-            None => {
-                let headers = vec![hdr("Accept-Ranges", "bytes")];
-                req.respond(tiny_http::Response::new(tiny_http::StatusCode(200), headers, f, Some(len as usize), None))
-            }
-        }
+        let Some(path) = id.and_then(|id| proxy()?.files.lock().get(&id).cloned()) else { return crate::net::respond_not_found(req) };
+        let f = open(&path)?;
+        let len = f.len().ok_or_else(|| io::Error::other("unknown length"))?;
+        crate::net::respond_ranged(req, f, len, Vec::new(), |f, a| f.seek(SeekFrom::Start(a)).map(|_| ()))
     }
 
+    /// A loopback URL FFmpeg can read the file from (it can't read smb:// itself).
     pub fn url(p: &Path) -> Option<String> {
         use std::hash::{Hash, Hasher};
         let px = proxy()?;
@@ -273,7 +258,8 @@ mod proxy {
         p.hash(&mut h);
         let id = h.finish() >> 1;
         px.files.lock().insert(id, p.to_path_buf());
-        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("bin");
+        let ext = crate::util::extension_lower(p);
+        let ext = if ext.is_empty() { "bin".to_string() } else { ext };
         Some(format!("http://127.0.0.1:{}/f/{id}.{ext}", px.port))
     }
 }

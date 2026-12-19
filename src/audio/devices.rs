@@ -26,6 +26,7 @@ pub enum Route {
 }
 
 impl Route {
+    /// The name stored in settings.
     pub fn key(self) -> &'static str {
         match self {
             Route::Default => "default",
@@ -35,6 +36,7 @@ impl Route {
         }
     }
 
+    /// The route for a settings name; unknown names fall back to the desktop sound server.
     pub fn from_key(s: &str) -> Route {
         match s {
             "direct" => Route::Direct,
@@ -127,6 +129,7 @@ pub fn available_routes() -> Vec<Route> {
     v
 }
 
+/// The playback devices available on a route.
 pub fn devices(route: Route) -> Vec<OutDevice> {
     match route {
         Route::Direct => direct_devices(),
@@ -139,6 +142,7 @@ pub fn devices(route: Route) -> Vec<OutDevice> {
 // ---------------------------------------------------------------------------
 // Direct (ALSA hardware)
 
+/// Sound cards that can be opened directly (ALSA `hw:`), for bit-perfect playback.
 pub fn direct_devices() -> Vec<OutDevice> {
     let cards = std::fs::read_to_string("/proc/asound/cards").unwrap_or_default();
     let pcm = std::fs::read_to_string("/proc/asound/pcm").unwrap_or_default();
@@ -205,6 +209,7 @@ fn parse_direct(cards: &str, pcm: &str) -> Vec<OutDevice> {
 // ---------------------------------------------------------------------------
 // PipeWire / PulseAudio sinks
 
+/// PipeWire's audio sinks, from `pw-dump`.
 pub fn pipewire_sinks() -> Vec<OutDevice> {
     if let Ok(out) = Command::new("pw-dump").output() {
         if out.status.success() {
@@ -243,6 +248,7 @@ fn parse_pw_dump(json: &str) -> Vec<OutDevice> {
     out
 }
 
+/// PulseAudio sinks, through libpulse if it loads, otherwise `pactl`.
 pub fn pulse_sinks() -> Vec<OutDevice> {
     let v = pulse_sinks_pactl();
     if !v.is_empty() {

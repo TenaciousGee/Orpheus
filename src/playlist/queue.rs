@@ -98,6 +98,7 @@ impl PlayQueue {
         index
     }
 
+    /// Add tracks at the end; returns the position of the first.
     pub fn append(&mut self, ids: &[TrackId]) -> usize {
         self.insert(self.items.len(), ids)
     }
@@ -207,6 +208,7 @@ impl PlayQueue {
         }
     }
 
+    /// The track that will play next, without moving (for gapless preloading).
     pub fn peek_next(&self) -> Option<TrackId> {
         self.next_index(false).map(|i| self.items[i].id)
     }
@@ -226,6 +228,7 @@ impl PlayQueue {
         self.current_id()
     }
 
+    /// Step back one track.
     pub fn previous(&mut self) -> Option<TrackId> {
         let c = self.current?;
         let i = if c == 0 {
@@ -249,6 +252,8 @@ impl PlayQueue {
         self.items.extend(rest);
     }
 
+    /// Turn shuffle on (the upcoming tracks are put in a random order) or off
+    /// (their original order comes back, with anything added since at the end).
     pub fn set_shuffle(&mut self, on: bool) {
         if on == self.shuffle {
             return;
@@ -284,14 +289,23 @@ impl PlayQueue {
         }
     }
 
+    /// Save the queue so it survives a restart. Failure is logged: losing
+    /// the queue is a nuisance, not worth interrupting playback for.
     pub fn save(&self, path: &std::path::Path) {
-        if let Ok(s) = serde_json::to_string(self) {
-            let _ = std::fs::write(path, s);
+        let written = serde_json::to_string(self).map_err(anyhow::Error::from).and_then(|s| Ok(std::fs::write(path, s)?));
+        if let Err(e) = written {
+            log::warn!("saving the queue to {}: {e:#}", path.display());
         }
     }
 
+    /// Load the queue saved last time, or start empty (first run, or a file
+    /// that can't be parsed, which is logged).
     pub fn load(path: &std::path::Path) -> PlayQueue {
-        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        let Some(text) = crate::util::read_optional(path) else { return PlayQueue::default() };
+        serde_json::from_str(&text).unwrap_or_else(|e| {
+            log::warn!("{}: {e}", path.display());
+            PlayQueue::default()
+        })
     }
 }
 

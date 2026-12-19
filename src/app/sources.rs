@@ -4,6 +4,15 @@
 //! Settings > Network: media servers (DLNA/UPnP) and SMB shares as library
 //! sources. Reading them happens with the library scan (see `start_scan`).
 
+use super::keys;
+
+/// How long to wait for media servers to answer a search.
+const MEDIA_SERVER_SEARCH_MS: u64 = 2_500;
+/// Opening the Network page searches again if the last search is older.
+const MEDIA_SERVER_RESEARCH_SECS: u64 = 300;
+/// The badge label a user can give a share or server.
+const MAX_SOURCE_LABEL_CHARS: usize = 20;
+use super::copy;
 use super::*;
 use crate::config::NetSource;
 use crate::online::dlna::{self, MediaServerInfo};
@@ -29,10 +38,6 @@ pub fn normalise_share(input: &str) -> Option<String> {
     Some(out)
 }
 
-fn plural(n: usize, one: &str) -> String {
-    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
-}
-
 impl App {
     /// Make the sources' badges and share sign-ins known to the rest of the app.
     pub(super) fn init_sources(&self) {
@@ -44,9 +49,9 @@ impl App {
 
     fn status_detail(&self, root: &str, fallback: &str) -> (String, bool) {
         match self.source_status.get(root) {
-            Some(Ok(n)) => (format!("In your library \u{00B7} {}", plural(*n, "song")), false),
+            Some(Ok(n)) => (copy::songs_in_library(*n), false),
             Some(Err(e)) => (e.clone(), true),
-            None if self.busy => ("Reading\u{2026}".into(), false),
+            None if self.busy => (copy::READING.into(), false),
             None => (fallback.to_string(), false),
         }
     }
@@ -56,7 +61,7 @@ impl App {
         self.ui.set_badges_queue(self.settings.badges_queue);
         let mut servers: Vec<NetRow> = Vec::new();
         for s in self.settings.network_sources.iter().filter(|s| !s.is_share()) {
-            let (detail, problem) = self.status_detail(&s.root, "Will be read at the next library scan");
+            let (detail, problem) = self.status_detail(&s.root, copy::READ_AT_NEXT_SCAN);
             servers.push(NetRow { root: ss(&s.root), name: ss(&s.name), detail: ss(detail), label: ss(&s.label), added: true, problem });
         }
         for m in &self.media_servers {
@@ -64,12 +69,15 @@ impl App {
                 continue;
             }
             let host = url::Url::parse(&m.location).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
-            let what =
-                if m.model.is_empty() || m.model.starts_with("Windows Media") { "Media server".to_string() } else { m.model.clone() };
+            let what = if m.model.is_empty() || m.model.starts_with("Windows Media") {
+                copy::GENERIC_MEDIA_SERVER.to_string()
+            } else {
+                m.model.clone()
+            };
             servers.push(NetRow {
                 root: ss(m.root()),
                 name: ss(&m.name),
-                detail: ss(format!("{what} at {host}")),
+                detail: ss(copy::media_server_at(&what, &host)),
                 label: ss(m.default_label()),
                 added: false,
                 problem: false,
@@ -81,12 +89,12 @@ impl App {
             .iter()
             .filter(|s| s.is_share())
             .map(|s| {
-                let (detail, problem) = self.status_detail(&s.root, "Will be read at the next library scan");
-                let who = if s.user.is_empty() { "guest".to_string() } else { s.user.clone() };
+                let (detail, problem) = self.status_detail(&s.root, copy::READ_AT_NEXT_SCAN);
+                let who = if s.user.is_empty() { copy::GUEST_USER.to_string() } else { s.user.clone() };
                 NetRow {
                     root: ss(&s.root),
                     name: ss(&s.root),
-                    detail: ss(format!("{detail} \u{00B7} signed in as {who}")),
+                    detail: ss(copy::signed_in_as(&detail, &who)),
                     label: ss(&s.label),
                     added: true,
                     problem,
@@ -97,7 +105,7 @@ impl App {
         self.ui.set_net_shares(ModelRc::from(Rc::new(VecModel::from(shares))));
         self.ui.set_smb_note(ss(match smb::available() {
             Ok(()) => String::new(),
-            Err(e) => format!("Network shares need {e}"),
+            Err(e) => copy::shares_need(e),
         }));
     }
 
@@ -109,14 +117,14 @@ impl App {
         self.ui.set_net_searching(true);
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Bg::MediaServers(dlna::discover(Duration::from_millis(2500))));
+            crate::util::send_or_drop(&tx, Bg::MediaServers(dlna::discover(Duration::from_millis(MEDIA_SERVER_SEARCH_MS))));
         });
     }
 
     /// Settings opened: look around if we haven't lately.
     pub(super) fn open_network_settings(&mut self) {
         self.push_net();
-        if self.net_searched.is_none_or(|t| t.elapsed() > Duration::from_secs(300)) {
+        if self.net_searched.is_none_or(|t| t.elapsed() > Duration::from_secs(MEDIA_SERVER_RESEARCH_SECS)) {
             self.discover_media_servers();
         }
     }
@@ -131,10 +139,7 @@ impl App {
         }
         let n = found.len();
         self.media_servers.extend(found);
-        self.ui.set_net_status(ss(match n {
-            0 => "No media servers answered. If yours is on another subnet or behind a firewall, add it by address.".to_string(),
-            n => format!("Found {}.", plural(n, "media server")),
-        }));
+        self.ui.set_net_status(ss(copy::media_servers_found(n)));
         self.push_net();
     }
 
@@ -155,7 +160,7 @@ impl App {
         self.source_status.remove(&root);
         self.init_sources();
         self.settings.save();
-        self.ui.set_net_status(ss(format!("Adding {}: its music will appear in the library shortly.", m.name)));
+        self.ui.set_net_status(ss(copy::adding_server(&m.name)));
         self.push_net();
         self.sync_sources_now();
     }
@@ -173,14 +178,14 @@ impl App {
 
     pub(super) fn net_action(&mut self, act: &str, root: &str) {
         match act {
-            "search" => self.discover_media_servers(),
-            "sync" => self.sync_sources_now(),
-            "add" => {
+            keys::network::SEARCH => self.discover_media_servers(),
+            keys::network::SYNC => self.sync_sources_now(),
+            keys::network::ADD => {
                 if let Some(m) = self.media_servers.iter().find(|m| m.root() == root).cloned() {
                     self.add_server(m);
                 }
             }
-            "remove" => {
+            keys::network::REMOVE => {
                 let Some(i) = self.settings.network_sources.iter().position(|s| s.root == root) else { return };
                 let s = self.settings.network_sources.remove(i);
                 if s.is_share() {
@@ -188,14 +193,14 @@ impl App {
                 } else if !self.media_servers.iter().any(|m| m.root() == s.root) {
                     // Keep it listed, so it can be added back with one click.
                     self.media_servers.push(MediaServerInfo {
-                        udn: s.root.trim_start_matches("dlna://").to_string(),
+                        udn: dlna::udn_of(&s.root).to_string(),
                         name: s.name.clone(),
                         location: s.location.clone(),
                         ..Default::default()
                     });
                 }
                 // Hidden rather than deleted: adding it again brings back ratings and playlists.
-                dlna::mark_offline(&self.lib, root);
+                crate::util::log_failure("mark offline", dlna::mark_offline(&self.lib, root));
                 self.source_status.remove(root);
                 self.init_sources();
                 self.settings.save();
@@ -203,7 +208,7 @@ impl App {
                 self.reload_library_tree();
                 self.refresh_main();
                 self.refresh_library_text();
-                self.toast(&format!("Removed {} from the library", if s.name.is_empty() { &s.root } else { &s.name }));
+                self.toast(&copy::removed_source(if s.name.is_empty() { &s.root } else { &s.name }));
             }
             _ => {}
         }
@@ -220,7 +225,7 @@ impl App {
 
     pub(super) fn net_label(&mut self, root: &str, label: &str) {
         let Some(s) = self.settings.network_sources.iter_mut().find(|s| s.root == root) else { return };
-        s.label = label.trim().chars().take(20).collect();
+        s.label = label.trim().chars().take(MAX_SOURCE_LABEL_CHARS).collect();
         if s.label.is_empty() {
             s.label = if s.is_share() {
                 smb::server_share(&s.root).map(|x| x.0).unwrap_or_default()
@@ -240,10 +245,10 @@ impl App {
         if addr.is_empty() {
             return;
         }
-        self.ui.set_net_status(ss(format!("Looking for a media server at {addr}\u{2026}")));
+        self.ui.set_net_status(ss(copy::looking_for_server(&addr)));
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Bg::ServerProbed(dlna::probe(&addr).map_err(|e| format!("No media server found at {addr}: {e:#}"))));
+            crate::util::send_or_drop(&tx, Bg::ServerProbed(dlna::probe(&addr).map_err(|e| copy::no_server_at(&addr, format!("{e:#}")))));
         });
     }
 
@@ -259,15 +264,15 @@ impl App {
 
     pub(super) fn share_connect(&mut self) {
         let Some(root) = normalise_share(&self.ui.get_share_url()) else {
-            self.ui.set_share_status(ss("Enter the share as smb://server/share (a folder inside it is fine too)."));
+            self.ui.set_share_status(ss(copy::SHARE_ADDRESS_HELP));
             return;
         };
         if self.settings.network_sources.iter().any(|s| s.root == root) {
-            self.ui.set_share_status(ss("That share is already in your library."));
+            self.ui.set_share_status(ss(copy::SHARE_ALREADY_ADDED));
             return;
         }
         if let Err(e) = smb::available() {
-            self.ui.set_share_status(ss(format!("Network shares need {e}")));
+            self.ui.set_share_status(ss(copy::shares_need(e)));
             return;
         }
         let server = smb::server_share(&root).map(|x| x.0).unwrap_or_default();
@@ -282,13 +287,12 @@ impl App {
         };
         let pw = self.ui.get_share_pass().to_string();
         self.ui.set_share_checking(true);
-        self.ui.set_share_status(ss(format!("Connecting to {server}\u{2026}")));
+        self.ui.set_share_status(ss(copy::connecting_to(&server)));
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             smb::set_credentials(&src.root, &src.user, &pw, &src.workgroup);
-            let r =
-                crate::vfs::list_dir(std::path::Path::new(&src.root)).map(|v| v.len()).map_err(|e| format!("Couldn't open the share: {e}"));
-            let _ = tx.send(Bg::ShareChecked(r.map(|n| (src, pw, n))));
+            let r = crate::vfs::list_dir(std::path::Path::new(&src.root)).map(|v| v.len()).map_err(copy::share_unreadable);
+            crate::util::send_or_drop(&tx, Bg::ShareChecked(r.map(|n| (src, pw, n))));
         });
     }
 
@@ -301,19 +305,15 @@ impl App {
                 self.settings.network_sources.push(src);
                 self.init_sources();
                 self.settings.save();
-                for (f, v) in [("url", ""), ("user", ""), ("pass", ""), ("group", ""), ("label", "")] {
-                    let v = ss(v);
-                    match f {
-                        "url" => self.ui.set_share_url(v),
-                        "user" => self.ui.set_share_user(v),
-                        "pass" => self.ui.set_share_pass(v),
-                        "group" => self.ui.set_share_group(v),
-                        _ => self.ui.set_share_label(v),
-                    }
-                }
+                // Clear the form for the next share.
+                self.ui.set_share_url(ss(""));
+                self.ui.set_share_user(ss(""));
+                self.ui.set_share_pass(ss(""));
+                self.ui.set_share_group(ss(""));
+                self.ui.set_share_label(ss(""));
                 self.ui.set_share_form(false);
                 self.ui.set_share_status(ss(""));
-                self.ui.set_net_status(ss(format!("Connected to {name}: reading its music now.")));
+                self.ui.set_net_status(ss(copy::connected_reading(&name)));
                 self.push_net();
                 self.sync_sources_now();
             }

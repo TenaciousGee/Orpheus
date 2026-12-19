@@ -19,6 +19,15 @@ pub struct Entry {
     pub duration_s: Option<i64>,
 }
 
+/// Extensions of the playlist files Orpheus can import.
+pub const PLAYLIST_EXTENSIONS: &[&str] = &["m3u", "m3u8"];
+
+/// Does the file's extension say it's an M3U playlist?
+pub fn is_playlist_file(p: &std::path::Path) -> bool {
+    PLAYLIST_EXTENSIONS.contains(&crate::util::extension_lower(p).as_str())
+}
+
+/// Write an extended M3U playlist, with paths relative to it if asked.
 pub fn export(tracks: &[Track], dest: &Path, relative: bool) -> std::io::Result<()> {
     let base = dest.parent().unwrap_or(Path::new("/"));
     let mut s = String::from("#EXTM3U\n");
@@ -34,6 +43,7 @@ pub fn export(tracks: &[Track], dest: &Path, relative: bool) -> std::io::Result<
     std::fs::write(dest, s)
 }
 
+/// Read an M3U or M3U8 playlist file.
 pub fn import(src: &Path) -> std::io::Result<Vec<Entry>> {
     let bytes = std::fs::read(src)?;
     let text = crate::cue::decode_text(&bytes);
@@ -41,6 +51,7 @@ pub fn import(src: &Path) -> std::io::Result<Vec<Entry>> {
     Ok(parse(&text, base))
 }
 
+/// Parse M3U text; relative paths are taken from `base`.
 pub fn parse(text: &str, base: &Path) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut title = None;
@@ -53,7 +64,7 @@ pub fn parse(text: &str, base: &Path) -> Vec<Entry> {
         }
         if let Some(rest) = l.strip_prefix("#EXTINF:") {
             let (d, t) = rest.split_once(',').unwrap_or((rest, ""));
-            dur = d.trim().split_whitespace().next().and_then(|v| v.parse().ok());
+            dur = d.split_whitespace().next().and_then(|v| v.parse().ok());
             title = Some(t.trim().to_string()).filter(|s| !s.is_empty());
             continue;
         }

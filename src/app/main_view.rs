@@ -4,7 +4,10 @@
 //! Centre panel: the play queue (tab 0) and open playlists (further tabs),
 //! plus everything that starts or changes playback.
 
+use super::copy;
+use super::keys;
 use super::*;
+use crate::online::upnp::TransportState;
 
 impl App {
     // ------------------------------------------------------------------
@@ -29,7 +32,7 @@ impl App {
             self.main_tabs = ids;
             self.main_tab = self.main_tab.min(self.main_tabs.len());
         }
-        let mut names = vec![ss(format!("Play queue ({})", self.queue.len()))];
+        let mut names = vec![ss(copy::play_queue_entry(self.queue.len()))];
         names.extend(self.main_tabs.iter().map(|&id| ss(self.lib.playlist(id).map(|p| p.name).unwrap_or_default())));
         self.ui.set_main_tabs(ModelRc::from(Rc::new(VecModel::from(names))));
         self.ui.set_main_tab(self.main_tab as i32);
@@ -98,13 +101,13 @@ impl App {
             };
             let left = self.queue.current.map(|c| self.rows.len().saturating_sub(c + 1)).unwrap_or(self.rows.len());
             let mode = if self.mode == PlaybackMode::PlaylistLed { "Playlist-led" } else { "Queue-led" };
-            self.ui.set_view_title(ss("Play queue"));
+            self.ui.set_view_title(ss(copy::PLAY_QUEUE));
             self.ui.set_view_missing(self.rows.iter().filter(|t| t.missing).count() as i32);
             self.ui.set_view_subtitle(ss(format!(
                 "{} tracks \u{00B7} {} \u{00B7} {left} to go ({}) \u{00B7} {mode}",
                 self.rows.len(),
-                fmt_time(total),
-                fmt_time(remaining)
+                crate::util::format_duration_ms(total),
+                crate::util::format_duration_ms(remaining)
             )));
             self.ui.set_view_editable(true);
         } else {
@@ -122,7 +125,11 @@ impl App {
             self.ui.set_view_title(ss(name));
             let is_static = matches!(p.as_ref().map(|p| &p.kind), Some(PlaylistKind::Static));
             self.ui.set_view_missing(if is_static { self.rows.iter().filter(|t| t.missing).count() as i32 } else { 0 });
-            self.ui.set_view_subtitle(ss(format!("{kind} \u{00B7} {} tracks \u{00B7} {}", self.rows.len(), fmt_time(total))));
+            self.ui.set_view_subtitle(ss(format!(
+                "{kind} \u{00B7} {} tracks \u{00B7} {}",
+                self.rows.len(),
+                crate::util::format_duration_ms(total)
+            )));
             self.ui.set_view_editable(self.current_is_static());
         }
         self.ui.set_sort_key(ss(&self.view_sort));
@@ -153,7 +160,7 @@ impl App {
             artist: ss(t.display_artist()),
             album: ss(&t.album),
             year: ss(t.year.map(|y| y.to_string()).unwrap_or_default()),
-            duration: ss(fmt_time(t.duration_ms)),
+            duration: ss(crate::util::format_duration_ms(t.duration_ms)),
             rating: t.rating as i32,
             loved: t.loved,
             plays: t.play_count as i32,
@@ -171,7 +178,7 @@ impl App {
     pub(super) fn refresh_main_flags(&mut self) {
         for i in 0..self.row_model.row_count().min(self.rows.len()) {
             let r = self.row(i);
-            let old = self.row_model.row_data(i).unwrap();
+            let Some(old) = self.row_model.row_data(i) else { continue };
             if old.playing != r.playing || old.played != r.played || old.num != r.num {
                 self.row_model.set_row_data(i, r);
             }
@@ -238,7 +245,7 @@ impl App {
                 let mut v = self.lib.playlist_tracks(id).unwrap_or_default();
                 sort_tracks(&mut v, key);
                 let ids: Vec<TrackId> = v.iter().map(|t| t.id).collect();
-                let _ = self.lib.set_playlist_tracks(id, &ids);
+                self.lib_write(copy::SAVING_PLAYLIST, |lib| lib.set_playlist_tracks(id, &ids));
                 self.view_sort.clear();
                 self.ui.set_sort_key(ss(key));
             }
@@ -250,14 +257,14 @@ impl App {
 
     pub(super) fn rate_rows(&mut self, i: usize, r: u8) {
         for id in self.selected_ids(i) {
-            let _ = self.lib.set_rating(id, r);
+            self.lib_write(copy::SAVING_RATING, |lib| lib.set_rating(id, r));
             self.after_stats_change(id);
         }
     }
 
     pub(super) fn love_row(&mut self, i: usize) {
         if let Some(t) = self.rows.get(i).cloned() {
-            let _ = self.lib.set_loved(t.id, !t.loved);
+            self.lib_write(copy::SAVING_LOVED, |lib| lib.set_loved(t.id, !t.loved));
             self.after_stats_change(t.id);
         }
     }
@@ -296,18 +303,18 @@ impl App {
                     self.play_current();
                 }
                 self.after_queue_change();
-                self.toast(&format!("Added {} track(s) to the queue", ids.len()));
+                self.toast(&copy::added_to_queue(ids.len()));
             }
             Some(pid) if self.current_is_static() => {
                 let mut cur = self.lib.playlist_track_ids(pid).unwrap_or_default();
                 let at = at.min(cur.len());
                 cur.splice(at..at, ids.iter().copied());
-                let _ = self.lib.set_playlist_tracks(pid, &cur);
+                self.lib_write(copy::SAVING_PLAYLIST, |lib| lib.set_playlist_tracks(pid, &cur));
                 self.refresh_main();
                 self.refresh_playlist_tree();
-                self.toast(&format!("Added {} track(s) to the playlist", ids.len()));
+                self.toast(&copy::added_to_playlist(ids.len()));
             }
-            Some(_) => self.toast("Auto-playlists are defined by their query; edit the query instead"),
+            Some(_) => self.toast(copy::AUTO_PLAYLIST_IS_QUERY),
         }
     }
 
@@ -332,7 +339,7 @@ impl App {
                 }
                 let at = to.saturating_sub(before).min(ids.len());
                 ids.splice(at..at, moving.iter().copied());
-                let _ = self.lib.set_playlist_tracks(pid, &ids);
+                self.lib_write(copy::SAVING_PLAYLIST, |lib| lib.set_playlist_tracks(pid, &ids));
                 self.selection = (at..at + moving.len()).collect();
                 self.refresh_main();
                 self.refresh_playlist_tree();
@@ -362,8 +369,8 @@ impl App {
     pub(super) fn row_action(&mut self, act: &str, i: usize) {
         let ids = self.selected_ids(i);
         match act {
-            "play" => self.row_activate(i),
-            "play-next" => {
+            keys::row_menu::PLAY => self.row_activate(i),
+            keys::row_menu::PLAY_NEXT => {
                 if self.main_tab == 0 {
                     // Move the selection to play next.
                     let sel = self.selected_indices(i);
@@ -373,14 +380,14 @@ impl App {
                     self.queue.play_next(&ids);
                     self.after_queue_change();
                 }
-                self.toast(&format!("{} track(s) will play next", ids.len()));
+                self.toast(&copy::will_play_next(ids.len()));
             }
-            "queue" => self.add_to_queue(&ids),
-            "new-playlist" => {
+            keys::row_menu::QUEUE => self.add_to_queue(&ids),
+            keys::row_menu::NEW_PLAYLIST => {
                 self.pending_new_playlist = ids;
                 self.prompt("new-playlist", "New playlist from selection", "");
             }
-            "remove" => {
+            keys::row_menu::REMOVE => {
                 let sel = self.selected_indices(i);
                 match self.current_playlist() {
                     None => {
@@ -389,13 +396,13 @@ impl App {
                         self.selection.clear();
                         self.after_queue_change();
                         if n < sel.len() {
-                            self.toast("The playing track stays in the queue");
+                            self.toast(copy::PLAYING_TRACK_STAYS);
                         }
                     }
                     Some(pid) if self.current_is_static() => {
                         let keep: Vec<TrackId> =
                             self.rows.iter().enumerate().filter(|(k, _)| !sel.contains(k)).map(|(_, t)| t.id).collect();
-                        let _ = self.lib.set_playlist_tracks(pid, &keep);
+                        self.lib_write(copy::SAVING_PLAYLIST, |lib| lib.set_playlist_tracks(pid, &keep));
                         self.selection.clear();
                         self.refresh_main();
                         self.refresh_playlist_tree();
@@ -403,13 +410,13 @@ impl App {
                     Some(_) => {}
                 }
             }
-            "rg-track" => self.calc_replaygain(ids, false),
-            "rg-album" => self.calc_replaygain(ids, true),
-            "tags" => self.open_tag_editor(&ids),
-            "art" => {
+            keys::row_menu::RG_TRACK => self.calc_replaygain(ids, false),
+            keys::row_menu::RG_ALBUM => self.calc_replaygain(ids, true),
+            keys::row_menu::TAGS => self.open_tag_editor(&ids),
+            keys::row_menu::ART => {
                 if let Some(t) = self.rows.get(i).cloned() {
                     self.fetch_art(t, true);
-                    self.toast("Looking for artwork\u{2026}");
+                    self.toast(copy::LOOKING_FOR_ARTWORK);
                 }
             }
             _ => {}
@@ -419,14 +426,14 @@ impl App {
     pub(super) fn view_action(&mut self, act: &str) {
         let ids: Vec<TrackId> = self.rows.iter().map(|t| t.id).collect();
         match act {
-            "clear-upcoming" => {
+            keys::view_menu::CLEAR_UPCOMING => {
                 self.queue.clear_upcoming();
                 self.after_queue_change();
             }
-            "clear-all" => {
+            keys::view_menu::CLEAR_ALL => {
                 // Keep a track that is actually playing; a paused or stopped one goes too.
                 let paused = if self.remote_tx.is_some() {
-                    self.remote_state.state == "PAUSED_PLAYBACK"
+                    self.remote_state.state == TransportState::Paused
                 } else {
                     self.engine.shared.paused.load(Ordering::Relaxed)
                 };
@@ -441,20 +448,20 @@ impl App {
                 self.selection.clear();
                 self.after_queue_change();
             }
-            "play" => self.play_collection(&ids, 0),
-            "queue" => self.add_to_queue(&ids),
-            "save-as-playlist" => {
+            keys::view_menu::PLAY => self.play_collection(&ids, 0),
+            keys::view_menu::QUEUE => self.add_to_queue(&ids),
+            keys::view_menu::SAVE_AS_PLAYLIST => {
                 self.pending_new_playlist = ids;
                 let name = if self.main_tab == 0 { "Queue".to_string() } else { format!("{} (copy)", self.ui.get_view_title()) };
                 self.prompt("new-playlist", "Save as playlist", &name);
             }
-            "rebuild" => {
+            keys::view_menu::REBUILD => {
                 let pid = self.current_playlist();
                 if pid.is_some() || self.main_tab == 0 {
                     self.rebuild_from_library(pid);
                 }
             }
-            "export" => {
+            keys::view_menu::EXPORT => {
                 let name = if self.main_tab == 0 { "Play queue".to_string() } else { self.ui.get_view_title().to_string() };
                 self.export_ids(&ids, &name);
             }
@@ -494,7 +501,7 @@ impl App {
 
     pub(super) fn is_playing(&self) -> bool {
         if self.remote_tx.is_some() {
-            matches!(self.remote_state.state.as_str(), "PLAYING" | "TRANSITIONING" | "PAUSED_PLAYBACK")
+            self.remote_state.state.is_active()
         } else {
             self.engine.shared.playing.load(Ordering::Relaxed)
         }
@@ -511,7 +518,10 @@ impl App {
                 self.queue.replace(ids, start);
             }
             PlaybackMode::QueueLed => {
-                let at = if self.queue.current.is_some() && self.is_playing() { self.queue.current.unwrap() + 1 } else { self.queue.len() };
+                let at = match self.queue.current {
+                    Some(c) if self.is_playing() => c + 1,
+                    _ => self.queue.len(),
+                };
                 let first = self.queue.insert(at, ids);
                 self.queue.jump(first + start.min(ids.len() - 1));
             }
@@ -531,7 +541,7 @@ impl App {
             self.play_current();
         }
         self.after_queue_change();
-        self.toast(&format!("Queued {} track(s)", ids.len()));
+        self.toast(&copy::queued(ids.len()));
     }
 
     pub(super) fn play_current(&mut self) {
@@ -544,20 +554,20 @@ impl App {
         let Some(t) = self.lib.get(id) else { return };
         // (Network files are checked when they're opened, off this thread.)
         if !crate::vfs::is_remote(&t.path) && !t.path.exists() {
-            self.lib.mark_missing(id);
-            self.status(&format!("\u{201C}{}\u{201D} can't be found; it may have been moved or deleted", t.display_title()));
+            crate::util::log_failure("mark missing", self.lib.mark_missing(id));
+            self.status(&copy::track_missing(&t.display_title()));
             self.refresh_main();
             self.refresh_playlist_tree();
             return;
         }
         if let Some(tx) = &self.remote_tx {
             let next = self.queue.peek_next().and_then(|n| self.lib.get(n));
-            let _ = tx.send(RemoteCmd::Play(t.clone(), next));
+            crate::util::send_or_drop(tx, RemoteCmd::Play(t.clone(), next));
             self.remote_bump();
             self.remote_clock.reset();
             self.remote_started = Some(Instant::now());
             self.remote_state = RemoteStatus {
-                state: "TRANSITIONING".into(),
+                state: TransportState::Transitioning,
                 duration_ms: t.duration_ms,
                 volume: self.remote_state.volume,
                 ..Default::default()
@@ -592,15 +602,15 @@ impl App {
 
     pub(super) fn play_pause(&mut self) {
         if let Some(tx) = &self.remote_tx {
-            if self.now.is_none() || self.remote_state.state == "STOPPED" {
+            if self.now.is_none() || self.remote_state.state == TransportState::Stopped {
                 self.play_current_or_first();
-            } else if self.remote_state.state == "PLAYING" {
-                let _ = tx.send(RemoteCmd::Pause);
-                self.remote_state.state = "PAUSED_PLAYBACK".into();
+            } else if self.remote_state.state == TransportState::Playing {
+                crate::util::send_or_drop(tx, RemoteCmd::Pause);
+                self.remote_state.state = TransportState::Paused;
                 self.remote_bump();
             } else {
-                let _ = tx.send(RemoteCmd::Resume);
-                self.remote_state.state = "PLAYING".into();
+                crate::util::send_or_drop(tx, RemoteCmd::Resume);
+                self.remote_state.state = TransportState::Playing;
                 self.remote_bump();
             }
             return;
@@ -620,7 +630,7 @@ impl App {
             self.play_current();
             self.after_queue_change();
         } else {
-            self.toast("The queue is empty: double-click or drag something from the library");
+            self.toast(copy::QUEUE_EMPTY);
         }
     }
 
@@ -664,11 +674,11 @@ impl App {
             }
             match self.lib.find_moved(t) {
                 Some(n) => {
-                    self.lib.carry_stats(t.id, n);
+                    crate::util::log_failure("carry stats", self.lib.carry_stats(t.id, n));
                     map.insert(t.id, n);
                 }
                 None => {
-                    self.lib.mark_missing(t.id);
+                    crate::util::log_failure("mark missing", self.lib.mark_missing(t.id));
                     still += 1;
                 }
             }
@@ -677,7 +687,7 @@ impl App {
             match pid {
                 Some(p) => {
                     let new: Vec<TrackId> = ids.iter().map(|i| *map.get(i).unwrap_or(i)).collect();
-                    let _ = self.lib.set_playlist_tracks(p, &new);
+                    self.lib_write(copy::SAVING_PLAYLIST, |lib| lib.set_playlist_tracks(p, &new));
                 }
                 None => {
                     for e in self.queue.items.iter_mut() {
@@ -689,14 +699,7 @@ impl App {
             }
         }
         let found = map.len();
-        let what = if pid.is_some() { "playlist" } else { "queue" };
-        let msg = match (found, still) {
-            (0, 0) => format!("Every song in this {what} is present"),
-            (0, s) => format!("Couldn't find {s} song{} in your library", if s == 1 { "" } else { "s" }),
-            (f, 0) => format!("Found all {f} moved song{}; the {what} is complete again", if f == 1 { "" } else { "s" }),
-            (f, s) => format!("Found {f} moved song{}; {s} still can't be found", if f == 1 { "" } else { "s" }),
-        };
-        self.toast(&msg);
+        self.toast(&copy::rebuild_result(found, still, pid.is_some()));
         self.refresh_playlist_tree();
         self.refresh_main();
         (found, still)

@@ -12,9 +12,11 @@ mod integration_tests;
 mod library;
 mod model;
 mod mpris;
+mod net;
 mod online;
 mod playlist;
 mod themes;
+mod util;
 mod vfs;
 
 /// Desktop application id: matches the installed .desktop file, so the
@@ -54,7 +56,7 @@ fn main() -> anyhow::Result<()> {
     if let Err(e) = slint::set_xdg_app_id(APP_ID) {
         log::warn!("could not set the application id: {e}");
     }
-    let app = app::App::new(ui.clone_strong());
+    let app = app::App::new(ui.clone_strong())?;
     let paths: Vec<std::path::PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
     if !paths.is_empty() {
         app.borrow_mut().open_paths(&paths);

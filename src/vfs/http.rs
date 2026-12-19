@@ -9,21 +9,17 @@
 //! backwards.
 
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::OnceLock;
-use std::time::Duration;
 
-const FIRST: u64 = 256 * 1024;
-const MAX: u64 = 4 * 1024 * 1024;
+/// The first request after opening or seeking: small, so playback starts quickly.
+const FIRST_CHUNK_BYTES: u64 = 256 * 1024;
+/// Reading straight through, each request doubles up to this.
+const MAX_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+/// For servers without Range support: how much to read per refill.
+const STREAM_REFILL_BYTES: u64 = MAX_CHUNK_BYTES / 4;
+const HTTP_PARTIAL_CONTENT: u16 = 206;
 
 fn agent() -> &'static ureq::Agent {
-    static A: OnceLock<ureq::Agent> = OnceLock::new();
-    A.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(5))
-            .timeout_read(Duration::from_secs(20))
-            .user_agent(concat!("Orpheus/", env!("CARGO_PKG_VERSION"), " DLNADOC/1.50"))
-            .build()
-    })
+    crate::net::lan()
 }
 
 pub struct HttpReader {
@@ -46,13 +42,24 @@ fn io_err(e: ureq::Error) -> io::Error {
 }
 
 impl HttpReader {
+    /// Open a URL for reading. The first chunk is fetched now, so a URL that
+    /// doesn't work fails here rather than on the first read.
     pub fn open(url: &str) -> io::Result<HttpReader> {
-        let mut r =
-            HttpReader { url: url.to_string(), len: None, pos: 0, buf: Vec::new(), buf_start: 0, chunk: FIRST, stream: None, ranges: true };
+        let mut r = HttpReader {
+            url: url.to_string(),
+            len: None,
+            pos: 0,
+            buf: Vec::new(),
+            buf_start: 0,
+            chunk: FIRST_CHUNK_BYTES,
+            stream: None,
+            ranges: true,
+        };
         r.fetch()?;
         Ok(r)
     }
 
+    /// The total size, once the server has said.
     pub fn len(&self) -> Option<u64> {
         self.len
     }
@@ -63,7 +70,7 @@ impl HttpReader {
         }
         let end = self.pos + self.chunk - 1;
         let resp = agent().get(&self.url).set("Range", &format!("bytes={}-{}", self.pos, end)).call().map_err(io_err)?;
-        if resp.status() == 206 {
+        if resp.status() == HTTP_PARTIAL_CONTENT {
             if let Some(total) = resp.header("Content-Range").and_then(|v| v.rsplit('/').next()).and_then(|t| t.trim().parse().ok()) {
                 self.len = Some(total);
             }
@@ -72,7 +79,7 @@ impl HttpReader {
             self.buf = v;
             self.buf_start = self.pos;
             // Reading straight through: ask for more each time.
-            self.chunk = (self.chunk * 2).min(MAX);
+            self.chunk = (self.chunk * 2).min(MAX_CHUNK_BYTES);
             return Ok(());
         }
         // 200: the server ignored the range and is sending the whole file.
@@ -91,14 +98,14 @@ impl HttpReader {
             let resp = agent().get(&self.url).call().map_err(io_err)?;
             self.stream = Some((0, Box::new(resp.into_reader())));
         }
-        let (p, s) = self.stream.as_mut().unwrap();
+        let (p, s) = self.stream.as_mut().expect("a stream was opened above if there wasn't one");
         // Skip forward to the wanted position.
         if *p < self.pos {
             let skipped = io::copy(&mut s.take(self.pos - *p), &mut io::sink())?;
             *p += skipped;
         }
-        let mut v = Vec::with_capacity(MAX as usize / 4);
-        s.take(MAX / 4).read_to_end(&mut v)?;
+        let mut v = Vec::with_capacity(STREAM_REFILL_BYTES as usize);
+        s.take(STREAM_REFILL_BYTES).read_to_end(&mut v)?;
         self.buf_start = *p;
         *p += v.len() as u64;
         self.buf = v;
@@ -140,7 +147,7 @@ impl Seek for HttpReader {
         // A jump (rather than reading on) starts small again, so seeking is quick.
         let near = p >= self.buf_start && p <= self.buf_start + self.buf.len() as u64;
         if !near {
-            self.chunk = FIRST;
+            self.chunk = FIRST_CHUNK_BYTES;
         }
         self.pos = p;
         Ok(p)

@@ -13,6 +13,12 @@ const CONTEXT_READY: c_int = 4;
 const CONTEXT_FAILED: c_int = 5;
 const CONTEXT_TERMINATED: c_int = 6;
 const OPERATION_RUNNING: c_int = 0;
+/// A server that hasn't answered by then isn't going to.
+const REPLY_TIMEOUT_MS: u64 = 2000;
+/// Pause between polls of the (non-blocking) main loop.
+const POLL_INTERVAL_MS: u64 = 2;
+/// Our name in the server's client list.
+const CLIENT_NAME: &std::ffi::CStr = c"Orpheus";
 
 /// The start of `pa_sink_info`: only these fields are read.
 #[repr(C)]
@@ -69,13 +75,13 @@ unsafe fn list() -> Option<Vec<OutDevice>> {
     if ml.is_null() {
         return None;
     }
-    let ctx = ctx_new(ml_api(ml), c"Orpheus".as_ptr());
+    let ctx = ctx_new(ml_api(ml), CLIENT_NAME.as_ptr());
     let mut out: Vec<OutDevice> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_millis(REPLY_TIMEOUT_MS);
     // Step the loop without blocking, so a server that never answers can't hang us.
     let step = || {
         if ml_iter(ml, 0, std::ptr::null_mut()) == 0 {
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
         }
     };
     let mut ok = false;

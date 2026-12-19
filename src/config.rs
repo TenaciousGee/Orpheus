@@ -5,7 +5,7 @@
 
 use crate::model::{PlaybackMode, RepeatMode, ReplayGainMode};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -102,6 +102,7 @@ impl Layout {
         Self::PRESETS.iter().any(|p| p.eq_ignore_ascii_case(n)) || n.eq_ignore_ascii_case("Library")
     }
 
+    /// One of the built-in layouts by name; unknown names give the default.
     pub fn preset(name: &str) -> Layout {
         let base = Layout {
             preset: name.to_string(),
@@ -263,13 +264,14 @@ pub struct NetSource {
 }
 
 impl NetSource {
+    /// An SMB share (as opposed to a media server).
     pub fn is_share(&self) -> bool {
         self.root.starts_with("smb://")
     }
 }
 
 fn credentials_path() -> PathBuf {
-    dirs().config_dir().join("credentials.toml")
+    dirs().config_dir().join(CREDENTIALS_FILE)
 }
 
 /// The saved password for a network share.
@@ -293,7 +295,7 @@ pub fn set_password(root: &str, pw: &str) {
         m.insert(root.to_string(), pw.to_string());
     }
     if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
+        ensure_dir(d);
     }
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -302,7 +304,7 @@ pub fn set_password(root: &str, pw: &str) {
         .write(true)
         .create(true)
         .truncate(true)
-        .mode(0o600)
+        .mode(OWNER_ONLY_MODE)
         .open(&p)
         .and_then(|mut f| f.write_all(text.as_bytes()));
     if let Err(e) = r {
@@ -310,16 +312,32 @@ pub fn set_password(root: &str, pw: &str) {
     }
     // Tighten a file created before this existed.
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    if let Err(e) = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(OWNER_ONLY_MODE)) {
+        log::warn!("restricting {}: {e}", p.display());
+    }
 }
+
+/// What an output selector button plays through. Stored in settings as
+/// "local", "network" or "" (the names earlier versions wrote).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum QuickKind {
+    #[default]
+    #[serde(rename = "")]
+    Unused,
+    Local,
+    Network,
+}
+
+/// How many output selector buttons the top bar has.
+pub const QUICK_OUTPUT_SLOTS: usize = 3;
 
 /// One output selector button: a local device on a route, or a network player.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct QuickOutput {
     pub label: String,
-    /// "local", "network", or empty when the slot is unused.
-    pub kind: String,
+    pub kind: QuickKind,
     pub route: String,
     pub device: String,
     pub device_label: String,
@@ -330,7 +348,7 @@ pub struct QuickOutput {
 
 impl QuickOutput {
     pub fn is_set(&self) -> bool {
-        !self.kind.is_empty()
+        self.kind != QuickKind::Unused
     }
 }
 
@@ -359,7 +377,7 @@ impl Default for Settings {
             window_height: 900.0,
             theme: "orpheus".into(),
             accent: String::new(),
-            quick_outputs: vec![QuickOutput::default(); 3],
+            quick_outputs: vec![QuickOutput::default(); QUICK_OUTPUT_SLOTS],
             output_volumes: Default::default(),
             colours: Default::default(),
             rescan_minutes: 15,
@@ -374,29 +392,105 @@ impl Default for Settings {
     }
 }
 
+// ----------------------------------------------------------------------------
+// Where Orpheus keeps things. XDG folders: ~/.config/orpheus,
+// ~/.local/share/orpheus and ~/.cache/orpheus (or the Flatpak's own).
+
+/// Settings, in the config folder.
+pub const SETTINGS_FILE: &str = "settings.toml";
+/// Network share passwords, in the config folder, readable by the user only.
+pub const CREDENTIALS_FILE: &str = "credentials.toml";
+/// The music library, in the data folder.
+/// Unix permissions for files holding passwords: readable by the owner only.
+const OWNER_ONLY_MODE: u32 = 0o600;
+
+/// Limits applied to values typed into Settings (the sliders and spin
+/// boxes in ui/settings.slint use the same ranges).
+pub const BUFFER_MS_RANGE: (i32, i32) = (100, 4_000);
+pub const SPECTRUM_BANDS_RANGE: (i32, i32) = (12, 128);
+pub const RESCAN_MINUTES_RANGE: (i32, i32) = (0, 24 * 60);
+
+pub const LIBRARY_DB_FILE: &str = "library.db";
+/// The play queue between sessions, in the data folder.
+pub const QUEUE_FILE: &str = "queue.json";
+
+/// What the cache folder holds, each in its own subfolder. Everything here
+/// can be deleted; it's rebuilt when needed.
+#[derive(Debug, Clone, Copy)]
+pub enum Cache {
+    /// Album covers downloaded or fetched from media servers.
+    Artwork,
+    /// Lyrics fetched from LRCLIB.
+    Lyrics,
+    /// Seek-bar waveform overviews.
+    Waveforms,
+    /// Cover images handed to the desktop's media controls.
+    MediaControlArt,
+}
+
+impl Cache {
+    fn folder(self) -> &'static str {
+        match self {
+            Cache::Artwork => "art",
+            Cache::Lyrics => "lyrics",
+            Cache::Waveforms => "waveforms",
+            Cache::MediaControlArt => "mpris",
+        }
+    }
+}
+
+/// The standard folders. Without a home directory Orpheus can't keep a
+/// library or settings at all, so this is a hard error at start-up.
 pub fn dirs() -> directories::ProjectDirs {
-    directories::ProjectDirs::from("org", "Orpheus", "orpheus").expect("no home directory")
+    directories::ProjectDirs::from("org", "Orpheus", "orpheus").expect("Orpheus needs a home directory (HOME is not set)")
 }
 
+/// Create a folder if needed. Failures are logged: whatever then tries to
+/// write there reports its own, more specific error.
+pub fn ensure_dir(d: &Path) {
+    if let Err(e) = std::fs::create_dir_all(d) {
+        log::warn!("can't create {}: {e}", d.display());
+    }
+}
+
+/// ~/.config/orpheus/settings.toml (or the XDG equivalent).
 pub fn config_path() -> PathBuf {
-    dirs().config_dir().join("settings.toml")
+    dirs().config_dir().join(SETTINGS_FILE)
 }
 
+/// ~/.local/share/orpheus, created if needed: the library and queue.
 pub fn data_dir() -> PathBuf {
     let d = dirs().data_dir().to_path_buf();
-    let _ = std::fs::create_dir_all(&d);
+    ensure_dir(&d);
     d
 }
 
+/// ~/.cache/orpheus, created if needed: artwork, lyrics and waveforms.
 pub fn cache_dir() -> PathBuf {
     let d = dirs().cache_dir().to_path_buf();
-    let _ = std::fs::create_dir_all(&d);
+    ensure_dir(&d);
     d
+}
+
+/// A cache entry's path: `<cache>/<kind>/<hash of key>.<ext>`. The folder is
+/// created, so the caller can write straight away.
+pub fn cache_file(kind: Cache, key: impl std::hash::Hash, ext: &str) -> PathBuf {
+    cache_folder(kind).join(crate::util::hashed_file_name(key, ext))
+}
+
+/// One kind of cache's folder, created if needed.
+pub fn cache_folder(kind: Cache) -> PathBuf {
+    let dir = cache_dir().join(kind.folder());
+    ensure_dir(&dir);
+    dir
 }
 
 impl Settings {
+    /// Load the settings, upgrading ones saved by earlier versions. A file
+    /// that can't be read or parsed is logged and defaults are used (the
+    /// file is left alone until the next save).
     pub fn load() -> Settings {
-        let text = std::fs::read_to_string(config_path()).ok();
+        let text = crate::util::read_optional(&config_path());
         let mut s: Settings =
             text.as_deref().and_then(|t| toml::from_str(t).map_err(|e| log::warn!("settings: {e}")).ok()).unwrap_or_default();
         // Settings from before themes existed: let the visualisers follow the theme.
@@ -410,14 +504,15 @@ impl Settings {
         if s.layout.preset == "Library" {
             s.layout.preset = Layout::DEFAULT_PRESET.to_string();
         }
-        s.quick_outputs.resize(3, QuickOutput::default());
+        s.quick_outputs.resize(QUICK_OUTPUT_SLOTS, QuickOutput::default());
         s
     }
 
+    /// Save the settings. A failure is logged; the app carries on with them in memory.
     pub fn save(&self) {
         let p = config_path();
         if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
+            ensure_dir(d);
         }
         match toml::to_string_pretty(self) {
             Ok(s) => {
@@ -427,5 +522,30 @@ impl Settings {
             }
             Err(e) => log::warn!("serialising settings: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_output_kinds_read_settings_from_earlier_versions() {
+        // Earlier versions stored the kind as a plain string.
+        for (text, kind) in [("local", QuickKind::Local), ("network", QuickKind::Network), ("", QuickKind::Unused)] {
+            let q: QuickOutput = toml::from_str(&format!("kind = \"{text}\"\nlabel = \"x\"")).expect("valid quick output");
+            assert_eq!(q.kind, kind);
+            assert!(toml::to_string(&q).expect("serialises").contains(&format!("kind = \"{text}\"")));
+        }
+        assert!(!QuickOutput::default().is_set());
+    }
+
+    #[test]
+    fn default_settings_round_trip() {
+        let s = Settings::default();
+        let text = toml::to_string_pretty(&s).expect("serialises");
+        let back: Settings = toml::from_str(&text).expect("parses");
+        assert_eq!(back.quick_outputs.len(), QUICK_OUTPUT_SLOTS);
+        assert_eq!(back.output.buffer_ms, s.output.buffer_ms);
     }
 }

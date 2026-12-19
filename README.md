@@ -6,7 +6,7 @@ playlists, auto-playlists and a queue; detachable visualisations; synced lyrics;
 artwork download; one library across local folders, Plex and other DLNA media servers, and SMB
 network shares; and streaming to Sonos and other UPnP/DLNA players.
 
-![Orpheus playing a FLAC with lyrics and visualisations](docs/orpheus.png)
+![Orpheus playing a FLAC with lyrics and visualisations](docs/Orpheus_main.jpg)
 
 ## Installing
 
@@ -33,6 +33,33 @@ to your applications menu with its icon.
 
 On Fedora, full FFmpeg comes from RPM Fusion (the script falls back to Fedora's `ffmpeg-free`); on
 openSUSE it comes from Packman. On Arch, run `sudo pacman -Syu` first if packages can't be found.
+
+### Flatpak
+
+To build Orpheus as a Flatpak instead (for example on CachyOS or another Arch-based system):
+
+```sh
+sudo pacman -S --needed flatpak flatpak-builder git python-aiohttp python-tomlkit
+cd packaging/flatpak
+./build-flatpak.sh                  # add --bundle for a single orpheus.flatpak file to copy elsewhere
+```
+
+The script adds Flathub, installs the Freedesktop 26.08 runtime and Rust toolchain, lists the Rust
+crates from `Cargo.lock` with checksums (`cargo-sources.json`, so the build can run offline), builds
+a slimmed FFmpeg for Opus, WavPack, APE and Musepack, then builds and installs Orpheus for your
+user. On other distributions install the same four tools with your package manager.
+
+In the Flatpak:
+
+* Your music folder, `/run/media`, `/media` and `/mnt` are reachable. For music elsewhere:
+  `flatpak override --user --filesystem=/path/to/music org.orpheus.Orpheus`.
+* Settings and the library live in `~/.var/app/org.orpheus.Orpheus/`, separate from a native
+  install. `./build-flatpak.sh --copy-settings` copies your existing ones across (only if the
+  Flatpak has none yet).
+* Direct to hardware (bit-perfect) output, PipeWire, PulseAudio, Sonos, DLNA media servers and
+  media controls all work. SMB network shares don't: libsmbclient isn't part of the Flatpak
+  runtime, so mount the share on your system and add it as a folder instead. LADSPA plugins
+  installed on your system aren't visible inside the sandbox either.
 
 ### Building by hand
 
@@ -67,7 +94,7 @@ skipped if it is missing).
 | M3U / M3U8 | Import and export (relative paths, `file://` URLs, Latin-1 fallback; CUE tracks round-trip) |
 | Ratings, plays, loved | Stars and hearts in the list and Now Playing; play counted at 50% or 4 minutes; stats survive rescans and unmounted drives |
 | Artwork | Embedded, folder images, cache; downloads from MusicBrainz / Cover Art Archive with an iTunes fallback, optionally saved as `cover.jpg` |
-| Library tree | Artist > Album > Song tree with filter chips (all, recent, most played, loved, top rated, hi-res) and a filter box using the search language. Multi-select with Ctrl/Shift and drag into the queue or onto a playlist. Library and Playlists are tabs you can reorder by dragging, or show stacked with a movable divider |
+| Library tree | Artist > Album > Song tree with filter chips (all, recent, most played, loved, top rated, hi-res) and a filter box using the search language. Multi-select with Ctrl/Shift and drag into the queue or onto a playlist. An A-Z index beside the artists jumps to a letter: click it, or drag along it with the letter shown large as you go (# is for names starting with a number or symbol; letters with no artists are dimmed). Or just type: a letter jumps to the first artist starting with it (or the nearest one after it), and typing more letters quickly narrows it (typing "bea" finds Beach Boys before Beatles). Library and Playlists are tabs you can reorder by dragging, or show stacked with a movable divider |
 | Tag editing | Right-click songs, albums or artists: Edit tags. Title, artist, album, album artist, genre, mood, year, track, disc, BPM, composer and comment, for one song or many at once (fields that differ are left alone unless you type), plus setting or removing embedded cover art. Written with lofty to FLAC, MP3, M4A, Ogg, Opus, WavPack, APE and more |
 | Sound processing | Settings > Sound: 10-band graphic equaliser with presets and automatic headroom, headphone crossfeed (bs2b-style, three strengths), balance, stereo width (mono to extra wide), and LADSPA plugins (swh, CMT, TAP and others) with their controls, chained in any order. 64-bit processing; bypassed entirely in bit-perfect mode. A DSP badge shows when it's active |
 | Sonos rooms | While playing to Sonos, the rooms button in the transport bar lists every room: tick rooms to add them to the group or untick to drop them, and set each room's volume |
@@ -78,9 +105,11 @@ skipped if it is missing).
 | Lyrics | Sidecar `.lrc`, embedded tags, or [LRCLIB](https://lrclib.net); synced lyrics scroll and highlight the current line; click any synced line to jump to that point in the song. Show or hide the lyrics with the arrow (or the heading) in the lyrics header. The online search button appears only when no lyrics were found |
 | Sonos / network players | Discovery by SSDP on every network interface plus a scan for Sonos on the local subnet (works when a firewall blocks discovery replies), or add a player by IP. Sonos rooms and groups are listed as such and controlled through the group coordinator, with group volume. Files are streamed as-is where the player supports them; CUE tracks, unsupported codecs and anything beyond the player's limits (16-bit on Sonos S1, 48 kHz on all Sonos) are converted to WAV on the fly. The chosen player is remembered. Orpheus follows the player when it moves on to the next track by itself, and each output keeps its own volume (a network player's own volume is read back from it, including changes made in the Sonos app). The visualisers keep working: Orpheus silently decodes the same track and keeps it in step with the position the player reports, which it polls four times a second to catch each second ticking over. Their meters read as they would on your local output at its volume. Expect them to be within a fraction of a second of what you hear; if the track can't be decoded locally the visuals panel is dimmed with a note |
 
-![Selecting the quick outputs](docs/outputs.png)
+![Selecting the quick outputs](docs/Orpheus_quick_output_selector.jpg)
 
-![Playlists](docs/playlists.png)
+![Playlists](docs/Orpheus_playlists.jpg)
+
+![Visualisations](docs/Orpheus_visualisations.jpg)
 
 ### Search language
 
@@ -101,7 +130,8 @@ Sort specs for auto-playlists: `artist, year, album, disc, track`, `plays desc`,
 
 ### Keyboard
 
-`Space` play/pause, `Delete` removes the selected queue or playlist rows, `Alt+Left/Right` previous/next. Click, Ctrl-click and Shift-click
+`Space` play/pause, `Delete` removes the selected queue or playlist rows, `Alt+Left/Right` previous/next.
+Type letters or digits to jump to an artist in the library (it brings the Library tab forward). Click, Ctrl-click and Shift-click
 to select (in the tree and the queue); drag to add or reorder; double-click to play; right-click
 for menus. Files and folders can also be dropped in from a file manager.
 
@@ -123,7 +153,7 @@ For bit-perfect playback choose *Direct to hardware*, your DAC, and tick **Bit-p
 
 ## Sonos and other network players
 
-![Multi network player selection](docs/sonos.png)
+![Multi network player selection](docs/Orpheus_sonos_rooms.jpg)
 
 Players are found automatically (also at start-up when one was chosen before). If yours doesn't
 appear:
@@ -172,9 +202,9 @@ too; either way ratings, play counts and playlists are kept for when it returns.
 
 ## Themes
 
-![Themes](docs/theme_selector.png)
+![Themes](docs/Orpheus_main_themes.jpg)
 
-![Orpheus with Mcintosh theme](docs/orpheus_mcintosh.png)
+![Orpheus with Mcintosh theme](docs/Orpheus_main_mcintosh_theme.jpg)
 
 Each equipment theme maps the hi-fi onto the window: the transport bar is the
 faceplate, the seek bar, visualisers and output selector are the dial window,
@@ -214,6 +244,9 @@ src/
   online/              artwork, lyrics, UPnP/Sonos discovery, control and streaming, DLNA media servers
   themes.rs            theme definitions, accent colours, desktop light/dark detection
   app/                 UI controller: queue and tabs, library/playlist trees, output, quick outputs, appearance
+  app/copy.rs          every message the app shows, in one place
+  app/keys.rs          the action keys the Slint UI sends (a test checks them against ui/*.slint)
+  net.rs, util.rs      shared HTTP clients and timeouts; small helpers (time formatting, plurals, paths)
 ui/                    Slint markup: theme, widgets, main window, visualiser window
 ```
 

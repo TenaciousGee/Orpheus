@@ -3,6 +3,11 @@
 
 //! Settings > Sound: equaliser, crossfeed, balance, width and LADSPA plugins.
 
+use super::keys;
+
+/// Plugin control values this large are shown without decimals.
+const WHOLE_NUMBERS_FROM: f32 = 100.0;
+use super::copy;
 use super::*;
 use crate::audio::dsp::{PluginSlot, EQ_PRESETS};
 use crate::audio::ladspa::{self, PluginInfo};
@@ -37,7 +42,7 @@ impl App {
         let pre = d.preamp_db() as f32;
         ui.set_dsp_preamp(if d.eq_auto_preamp { pre } else { d.eq_preamp });
         ui.set_dsp_auto_preamp(d.eq_auto_preamp);
-        ui.set_dsp_preamp_text(ss(if pre.abs() < 0.05 { "Level unchanged".to_string() } else { format!("Level {pre:+.1} dB") }));
+        ui.set_dsp_preamp_text(ss(copy::eq_level(pre)));
         ui.set_dsp_crossfeed(d.crossfeed);
         ui.set_dsp_crossfeed_level(d.crossfeed_level as i32);
         ui.set_dsp_balance(d.balance);
@@ -62,7 +67,7 @@ impl App {
                                     toggle: c.toggle,
                                     text: ss(if c.integer {
                                         format!("{}", v.round())
-                                    } else if v.abs() >= 100.0 {
+                                    } else if v.abs() >= WHOLE_NUMBERS_FROM {
                                         format!("{v:.0}")
                                     } else {
                                         format!("{v:.2}")
@@ -129,7 +134,7 @@ impl App {
             }
         }
         if self.plugin_list.is_empty() {
-            self.toast("No LADSPA plugins found. Install some (for example the swh-plugins or tap-plugins package) and try again.");
+            self.toast(copy::NO_LADSPA_PLUGINS);
         }
         self.ui.set_dsp_add_index(if self.plugin_list.is_empty() { -1 } else { 0 });
         self.push_dsp_ui();
@@ -150,9 +155,9 @@ impl App {
         let d = &mut self.settings.dsp;
         let idx = i.max(0) as usize;
         match key {
-            "enabled" => d.enabled = v > 0.5,
+            keys::sound::ENABLED => d.enabled = v > 0.5,
             "eq_enabled" => d.eq_enabled = v > 0.5,
-            "eq" => {
+            keys::sound::EQ => {
                 if let Some(g) = d.eq_gains.get_mut(idx) {
                     *g = v.clamp(-12.0, 12.0);
                 }
@@ -166,22 +171,22 @@ impl App {
                     d.enabled = d.enabled || idx > 0;
                 }
             }
-            "preamp" => d.eq_preamp = v.clamp(-12.0, 12.0),
+            keys::sound::PREAMP => d.eq_preamp = v.clamp(-12.0, 12.0),
             "auto_preamp" => {
                 d.eq_auto_preamp = v > 0.5;
                 if d.eq_auto_preamp {
                     d.eq_preamp = 0.0;
                 }
             }
-            "crossfeed" => {
+            keys::sound::CROSSFEED => {
                 d.crossfeed = v > 0.5;
                 if d.crossfeed {
                     d.enabled = true;
                 }
             }
             "crossfeed_level" => d.crossfeed_level = idx.min(2),
-            "balance" => d.balance = v.clamp(-1.0, 1.0),
-            "width" => d.width = v.clamp(0.0, 2.0),
+            keys::sound::BALANCE => d.balance = v.clamp(-1.0, 1.0),
+            keys::sound::WIDTH => d.width = v.clamp(0.0, 2.0),
             "plugin_add" => {
                 if let Some(info) = self.plugin_view.get(idx).and_then(|&k| self.plugin_list.get(k)).cloned() {
                     d.plugins.push(PluginSlot {

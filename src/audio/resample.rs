@@ -19,11 +19,13 @@ pub struct Resampler {
 const CHUNK: usize = 1024;
 
 impl Resampler {
+    /// A high-quality resampler between two rates.
     pub fn new(from: u32, to: u32, channels: usize) -> Result<Resampler> {
         let inner = FftFixedIn::<f32>::new(from as usize, to as usize, CHUNK, 2, channels)?;
         Ok(Resampler { inner, channels, pending: vec![Vec::new(); channels], from, to })
     }
 
+    /// Forget buffered audio (after a seek).
     pub fn reset(&mut self) {
         if let Ok(r) = FftFixedIn::<f32>::new(self.from as usize, self.to as usize, CHUNK, 2, self.channels) {
             self.inner = r;
@@ -37,7 +39,7 @@ impl Resampler {
     pub fn process(&mut self, interleaved: &[i32]) -> Vec<i32> {
         let ch = self.channels;
         for (i, &s) in interleaved.iter().enumerate() {
-            self.pending[i % ch].push(s as f32 / 2_147_483_648.0);
+            self.pending[i % ch].push(super::sample_to_f32(s));
         }
         let mut out = Vec::new();
         while self.pending[0].len() >= self.inner.input_frames_next() {
@@ -64,7 +66,7 @@ impl Resampler {
         for p in &mut self.pending {
             p.resize(n, 0.0);
         }
-        let chunk: Vec<Vec<f32>> = self.pending.iter_mut().map(|p| p.drain(..).collect()).collect();
+        let chunk: Vec<Vec<f32>> = self.pending.iter_mut().map(std::mem::take).collect();
         let mut out = Vec::new();
         if let Ok(res) = self.inner.process(&chunk, None) {
             let keep = (real as u64 * self.to as u64 / self.from as u64) as usize;
@@ -86,7 +88,7 @@ fn interleave_into(planar: &[Vec<f32>], out: &mut Vec<i32>) {
     out.reserve(frames * planar.len());
     for f in 0..frames {
         for c in planar {
-            out.push((c[f].clamp(-1.0, 0.999_999_9) * 2_147_483_648.0) as i32);
+            out.push(super::f32_to_sample(c[f]));
         }
     }
 }

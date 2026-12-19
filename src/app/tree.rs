@@ -4,6 +4,18 @@
 //! Left pane: the library tree (Artist > Album > Song), the playlists tree,
 //! selection, context actions and drag-and-drop targets.
 
+use super::keys;
+
+/// The library tree lists artists, then their albums by year.
+const LIBRARY_TREE_ORDER: &str = "artist, year, album, disc, track";
+/// A filter matching this few artists opens them all, so matches show.
+const EXPAND_ALL_UP_TO_ARTISTS: usize = 6;
+/// Slots in the A-Z strip: "#" (digits and symbols) then A to Z.
+const LETTER_SLOTS: usize = 27;
+/// Letters typed within this of each other build up one search ("be" for
+/// Beatles); after it, typing starts afresh and the hint disappears.
+const TYPE_TO_JUMP_RESET_MS: u64 = 1_100;
+use super::copy;
 use super::*;
 
 const FILTERS: [(&str, &str); 6] = [
@@ -78,7 +90,7 @@ pub fn group_tracks(tracks: Vec<Track>) -> Vec<ArtistGroup> {
         if out.last().map(|a| a.name != artist).unwrap_or(true) {
             out.push(ArtistGroup { name: artist, albums: Vec::new() });
         }
-        let a = out.last_mut().unwrap();
+        let a = out.last_mut().expect("an artist group was pushed above if needed");
         let source = source_of(&t);
         match a.albums.iter_mut().find(|al| al.name == album && al.source == source) {
             Some(al) => al.tracks.push(t),
@@ -114,10 +126,17 @@ impl App {
             // "a OR b" filters must bind as a group before adding the text.
             (false, false) => base.split(" OR ").map(|b| format!("{b} {}", self.lib_text)).collect::<Vec<_>>().join(" OR "),
         };
-        let tracks = self.lib.search(&q, "artist, year, album, disc, track", None).unwrap_or_default();
+        let tracks = match self.lib.search(&q, LIBRARY_TREE_ORDER, None) {
+            Ok(t) => t,
+            // Most likely a half-typed query; show nothing rather than stale results.
+            Err(e) => {
+                log::debug!("library filter {q:?}: {e:#}");
+                Vec::new()
+            }
+        };
         self.lib_groups = group_tracks(tracks);
         // Filtering: expand everything when the result is small, so matches are visible.
-        if !self.lib_text.trim().is_empty() && self.lib_groups.len() <= 6 {
+        if !self.lib_text.trim().is_empty() && self.lib_groups.len() <= EXPAND_ALL_UP_TO_ARTISTS {
             for a in &self.lib_groups {
                 self.lib_expanded.insert(a.name.clone());
                 if a.albums.len() <= 3 {
@@ -182,7 +201,7 @@ impl App {
                     let num = t.track_no.map(|n| format!("{n:02}  ")).unwrap_or_default();
                     rows.push(TreeRow {
                         label: ss(format!("{num}{}", t.display_title())),
-                        detail: ss(fmt_time(t.duration_ms)),
+                        detail: ss(crate::util::format_duration_ms(t.duration_ms)),
                         depth: 2,
                         expandable: false,
                         expanded: false,
@@ -201,7 +220,7 @@ impl App {
         self.lib_nodes = nodes;
         self.lib_model.set_vec(rows);
         // Which letters of the A-Z index have artists.
-        let mut letters = [false; 27];
+        let mut letters = [false; LETTER_SLOTS];
         for a in &self.lib_groups {
             letters[letter_slot(&a.name)] = true;
         }
@@ -253,7 +272,7 @@ impl App {
         if !c.is_alphanumeric() || self.lib_groups.is_empty() {
             return false;
         }
-        if self.type_at.elapsed() > Duration::from_millis(1100) {
+        if self.type_at.elapsed() > Duration::from_millis(TYPE_TO_JUMP_RESET_MS) {
             self.type_buf.clear();
         }
         self.type_buf.extend(c.to_lowercase());
@@ -272,7 +291,7 @@ impl App {
         if let Some(row) = self.pending_jump.take() {
             self.scroll_library_to(row);
         }
-        if !self.ui.get_jump_hint().is_empty() && self.type_at.elapsed() > Duration::from_millis(1100) {
+        if !self.ui.get_jump_hint().is_empty() && self.type_at.elapsed() > Duration::from_millis(TYPE_TO_JUMP_RESET_MS) {
             self.ui.set_jump_hint(ss(""));
             self.type_buf.clear();
         }
@@ -345,7 +364,7 @@ impl App {
                     nodes.push(PlNode::Song(t.id));
                     rows.push(TreeRow {
                         label: ss(format!("{} \u{00B7} {}", t.display_title(), t.display_artist())),
-                        detail: ss(if t.missing { "missing".to_string() } else { fmt_time(t.duration_ms) }),
+                        detail: ss(if t.missing { "missing".to_string() } else { crate::util::format_duration_ms(t.duration_ms) }),
                         missing: t.missing,
                         depth: 1,
                         expandable: false,
@@ -417,7 +436,7 @@ impl App {
     // Selection & activation
 
     fn sel_mut(&mut self, pane: &str) -> (&mut HashSet<usize>, &mut Option<usize>, Rc<VecModel<TreeRow>>) {
-        if pane == "lib" {
+        if pane == keys::drag_source::LIB {
             (&mut self.lib_sel, &mut self.lib_anchor, self.lib_model.clone())
         } else {
             (&mut self.pl_sel, &mut self.pl_anchor, self.pl_model.clone())
@@ -425,7 +444,7 @@ impl App {
     }
 
     pub(super) fn tree_click(&mut self, pane: &str, i: usize, ctrl: bool, shift: bool) {
-        if pane == "pl" && matches!(self.pl_nodes.get(i), Some(PlNode::Header) | None) {
+        if pane == keys::drag_source::PL && matches!(self.pl_nodes.get(i), Some(PlNode::Header) | None) {
             return;
         }
         let (sel, anchor, model) = self.sel_mut(pane);
@@ -449,7 +468,7 @@ impl App {
         }
         let sel = sel.clone();
         for k in 0..model.row_count() {
-            let mut r = model.row_data(k).unwrap();
+            let Some(mut r) = model.row_data(k) else { continue };
             let s = sel.contains(&k);
             if r.selected != s {
                 r.selected = s;
@@ -457,7 +476,7 @@ impl App {
             }
         }
         // Clicking a playlist opens it in the centre panel.
-        if pane == "pl" && !ctrl && !shift {
+        if pane == keys::drag_source::PL && !ctrl && !shift {
             if let Some(PlNode::Playlist(id, _)) = self.pl_nodes.get(i).cloned() {
                 self.open_playlist_tab(id);
             }
@@ -465,7 +484,7 @@ impl App {
     }
 
     pub(super) fn tree_toggle(&mut self, pane: &str, i: usize) {
-        if pane == "lib" {
+        if pane == keys::drag_source::LIB {
             let key = match self.lib_nodes.get(i) {
                 Some(LibNode::Artist(a)) => self.lib_groups[*a].name.clone(),
                 Some(LibNode::Album(a, b)) => {
@@ -491,12 +510,12 @@ impl App {
     /// Track ids for the current selection in a pane (in display order, no duplicates).
     pub(super) fn tree_selection_ids(&self, pane: &str) -> Vec<TrackId> {
         let mut sel: Vec<usize> =
-            if pane == "lib" { self.lib_sel.iter().copied().collect() } else { self.pl_sel.iter().copied().collect() };
+            if pane == keys::drag_source::LIB { self.lib_sel.iter().copied().collect() } else { self.pl_sel.iter().copied().collect() };
         sel.sort_unstable();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for i in sel {
-            let ids: Vec<TrackId> = if pane == "lib" {
+            let ids: Vec<TrackId> = if pane == keys::drag_source::LIB {
                 self.lib_nodes.get(i).map(|n| self.lib_node_tracks(*n).iter().map(|t| t.id).collect()).unwrap_or_default()
             } else {
                 self.pl_nodes.get(i).map(|n| self.pl_node_tracks(n)).unwrap_or_default()
@@ -512,7 +531,7 @@ impl App {
 
     /// Ids for a drag that started on row `i`: the selection if `i` is in it, else just `i`.
     fn drag_ids(&mut self, pane: &str, i: usize) -> Vec<TrackId> {
-        let in_sel = if pane == "lib" { self.lib_sel.contains(&i) } else { self.pl_sel.contains(&i) };
+        let in_sel = if pane == keys::drag_source::LIB { self.lib_sel.contains(&i) } else { self.pl_sel.contains(&i) };
         if !in_sel {
             self.tree_click(pane, i, false, false);
         }
@@ -528,7 +547,7 @@ impl App {
         // the tab on show is the very playlist that was played.
         let changed = self.queue.len() != before || self.queue.current_id() != before_cur;
         let open_pl = if self.main_tab > 0 { self.main_tabs.get(self.main_tab - 1).copied() } else { None };
-        let played_pl = if pane == "pl" {
+        let played_pl = if pane == keys::drag_source::PL {
             self.pl_nodes[..=i.min(self.pl_nodes.len().saturating_sub(1))]
                 .iter()
                 .rev()
@@ -547,7 +566,7 @@ impl App {
     }
 
     fn tree_activate_inner(&mut self, pane: &str, i: usize) {
-        if pane == "lib" {
+        if pane == keys::drag_source::LIB {
             let Some(node) = self.lib_nodes.get(i).copied() else { return };
             match node {
                 // A song plays in the context of its album.
@@ -582,7 +601,7 @@ impl App {
                 n => {
                     let ids = self.pl_node_tracks(n);
                     if ids.is_empty() {
-                        self.toast("Nothing in your library matches that yet");
+                        self.toast(copy::NOTHING_MATCHES_YET);
                     }
                     self.play_collection(&ids, 0);
                 }
@@ -592,20 +611,20 @@ impl App {
 
     pub(super) fn tree_context(&mut self, pane: &str, i: usize) {
         self.ctx_pane = pane.to_string();
-        let kind = if pane == "lib" {
-            "lib"
+        let kind = if pane == keys::drag_source::LIB {
+            keys::menu_kind::LIBRARY
         } else {
             match self.pl_nodes.get(i) {
-                Some(PlNode::Playlist(_, false)) => "playlist",
-                Some(PlNode::Playlist(_, true)) => "auto",
-                _ => "lib",
+                Some(PlNode::Playlist(_, false)) => keys::menu_kind::PLAYLIST,
+                Some(PlNode::Playlist(_, true)) => keys::menu_kind::AUTO_PLAYLIST,
+                _ => keys::menu_kind::LIBRARY,
             }
         };
         self.ui.set_menu_kind(ss(kind));
     }
 
     fn ctx_playlist(&self) -> Option<(i64, bool)> {
-        if self.ctx_pane != "pl" {
+        if self.ctx_pane != keys::drag_source::PL {
             return None;
         }
         let i = *self.pl_sel.iter().min()?;
@@ -618,69 +637,69 @@ impl App {
     pub(super) fn tree_action(&mut self, act: &str) {
         let pane = self.ctx_pane.clone();
         match act {
-            "replace" => {
+            keys::tree_menu::REPLACE => {
                 let ids = self.tree_selection_ids(&pane);
                 self.queue.replace(&ids, 0);
                 self.play_current();
                 self.after_queue_change();
             }
-            "play-next" => {
+            keys::tree_menu::PLAY_NEXT => {
                 let ids = self.tree_selection_ids(&pane);
                 self.queue.play_next(&ids);
                 self.after_queue_change();
-                self.toast(&format!("{} track(s) will play next", ids.len()));
+                self.toast(&copy::will_play_next(ids.len()));
             }
-            "queue" => {
+            keys::tree_menu::QUEUE => {
                 let ids = self.tree_selection_ids(&pane);
                 self.add_to_queue(&ids);
             }
-            "new-playlist" => {
+            keys::tree_menu::NEW_PLAYLIST => {
                 self.pending_new_playlist = self.tree_selection_ids(&pane);
                 self.prompt("new-playlist", "New playlist from selection", "");
             }
-            "open" => {
+            keys::tree_menu::OPEN => {
                 if let Some((id, _)) = self.ctx_playlist() {
                     self.open_playlist_tab(id);
                 }
             }
-            "rg" => {
+            keys::tree_menu::RG => {
                 let ids = self.tree_selection_ids(&pane);
                 self.calc_replaygain(ids, true);
             }
-            "tags" => {
+            keys::tree_menu::TAGS => {
                 let ids = self.tree_selection_ids(&pane);
                 self.open_tag_editor(&ids);
             }
-            "art" => {
+            keys::tree_menu::ART => {
                 if let Some(t) = self.tree_selection_ids(&pane).first().and_then(|id| self.lib.get(*id)) {
                     self.fetch_art(t, true);
-                    self.toast("Looking for artwork\u{2026}");
+                    self.toast(copy::LOOKING_FOR_ARTWORK);
                 }
             }
-            "edit" => {
+            keys::tree_menu::EDIT => {
                 if let Some((id, _)) = self.ctx_playlist() {
                     self.open_auto(id);
                 }
             }
-            "rename" => {
+            keys::tree_menu::RENAME => {
                 if let Some((id, _)) = self.ctx_playlist() {
                     let name = self.lib.playlist(id).map(|p| p.name).unwrap_or_default();
                     self.prompt(&format!("rename:{id}"), "Rename playlist", &name);
                 }
             }
-            "rebuild" => {
+            keys::tree_menu::REBUILD => {
                 if let Some((id, false)) = self.ctx_playlist() {
                     self.rebuild_from_library(Some(id));
                 }
             }
-            "export" => {
+            keys::tree_menu::EXPORT => {
                 if let Some((id, _)) = self.ctx_playlist() {
                     self.export_playlist(id);
                 }
             }
-            "delete" => {
+            keys::tree_menu::DELETE => {
                 if let Some((id, _)) = self.ctx_playlist() {
-                    let _ = self.lib.delete_playlist(id);
+                    self.lib_write(copy::SAVING_PLAYLIST_DELETION, |lib| lib.delete_playlist(id));
                     if let Some(pos) = self.main_tabs.iter().position(|&p| p == id) {
                         self.close_main_tab(pos + 1);
                     }
@@ -699,13 +718,16 @@ impl App {
     /// selected rows of the current centre view.
     fn payload_ids(&mut self, d: &slint::DataTransfer) -> (String, Vec<TrackId>) {
         let text = d.plain_text().map(|s| s.to_string()).unwrap_or_default();
-        let (kind, idx) = text.split_once(':').map(|(k, i)| (k.to_string(), i.parse::<usize>().unwrap_or(0))).unwrap_or_default();
-        let ids = match kind.as_str() {
-            "lib" | "pl" => self.drag_ids(&kind, idx),
-            "rows" => self.selected_ids(idx),
+        let Some((kind, idx)) = parse_drag_payload(&text) else {
+            log::debug!("ignoring a drop that isn't ours: {text:?}");
+            return (String::new(), Vec::new());
+        };
+        let ids = match kind {
+            keys::drag_source::LIB | keys::drag_source::PL => self.drag_ids(kind, idx),
+            keys::drag_source::ROWS => self.selected_ids(idx),
             _ => Vec::new(),
         };
-        (kind, ids)
+        (kind.to_string(), ids)
     }
 
     pub(super) fn drop_on_main(&mut self, d: &slint::DataTransfer, at: usize) {
@@ -717,7 +739,7 @@ impl App {
             return;
         }
         let text = d.plain_text().map(|s| s.to_string()).unwrap_or_default();
-        if let Some(i) = text.strip_prefix("rows:").and_then(|s| s.parse::<usize>().ok()) {
+        if let Some((keys::drag_source::ROWS, i)) = parse_drag_payload(&text) {
             // Reorder within the current view.
             let mut sel: Vec<usize> = if self.selection.contains(&i) { self.selection.iter().copied().collect() } else { vec![i] };
             sel.sort_unstable();
@@ -781,12 +803,7 @@ impl App {
                     .into_iter()
                     .filter_map(|e| e.ok())
                     .map(|e| e.into_path())
-                    .filter(|f| {
-                        f.extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| crate::model::AUDIO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
-                            .unwrap_or(false)
-                    })
+                    .filter(|f| crate::model::is_audio_file(f))
                     .collect();
                 v.sort();
                 v
@@ -795,8 +812,7 @@ impl App {
             };
             for f in files {
                 let f = std::fs::canonicalize(&f).unwrap_or(f);
-                let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-                if ext == "m3u" || ext == "m3u8" {
+                if crate::playlist::m3u::is_playlist_file(&f) {
                     if let Ok(entries) = m3u::import(&f) {
                         for e in entries {
                             if let Some(t) = self.lib.find_by_path(&e.path, e.cue_index.unwrap_or(0)) {
@@ -882,5 +898,26 @@ pub(super) fn add_guides(rows: &mut [TreeRow]) {
         if r.kind == "header" {
             cont[0] = false;
         }
+    }
+}
+
+/// Split a drag payload made by the UI's `make-drag("<source>:<index>")`
+/// into its source key and row index. Anything else (text dragged in from
+/// another app) gives `None`.
+fn parse_drag_payload(text: &str) -> Option<(&str, usize)> {
+    let (source, index) = text.split_once(':')?;
+    Some((source, index.parse().ok()?))
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::*;
+
+    #[test]
+    fn drag_payloads_parse_strictly() {
+        assert_eq!(parse_drag_payload("rows:12"), Some(("rows", 12)));
+        assert_eq!(parse_drag_payload("lib:0"), Some(("lib", 0)));
+        assert_eq!(parse_drag_payload("rows:"), None);
+        assert_eq!(parse_drag_payload("hello"), None);
     }
 }

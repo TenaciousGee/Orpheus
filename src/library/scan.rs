@@ -5,6 +5,10 @@
 //! sheets (external, embedded `CUESHEET` tags and native FLAC cue blocks).
 
 use super::Library;
+use crate::util::extension_lower;
+
+/// Report scan progress after this many files.
+const PROGRESS_EVERY_FILES: usize = 25;
 use crate::cue;
 use crate::model::{Track, AUDIO_EXTENSIONS};
 use crate::vfs;
@@ -29,9 +33,8 @@ fn mtime(p: &Path) -> i64 {
         .unwrap_or(0)
 }
 
-fn ext_of(p: &Path) -> String {
-    p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
-}
+/// CUE sheets are recognised by their extension.
+const CUE_EXTENSION: &str = "cue";
 
 /// Scan all roots. Unchanged files (same mtime) are skipped. Tracks that have
 /// disappeared are hidden (`present = 0`) rather than deleted so that ratings
@@ -41,10 +44,50 @@ fn ext_of(p: &Path) -> String {
 /// share that can't be reached hides its songs until it's back, just like an
 /// unplugged drive.
 pub fn scan(lib: &mut Library, roots: &[PathBuf], mut progress: impl FnMut(Progress)) -> Result<usize> {
-    let mut audio = Vec::new();
-    let mut cues = Vec::new();
-    // Modification times from the listing (SMB), saving a round trip per file.
-    let mut listed_mtime: HashMap<PathBuf, i64> = HashMap::new();
+    let listing = list_files(roots, &mut progress);
+    let known = known_mtimes(lib)?;
+    // Files seen this time. Anything known under these roots but not seen is
+    // marked missing at the end (not up front, so the library never looks
+    // empty while a background scan runs).
+    let seen: HashSet<String> = listing.audio.iter().map(|(_, p)| p.to_string_lossy().into_owned()).collect();
+    let mut counter = Counter { done: 0, total: listing.audio.len() + listing.cues.len() };
+
+    // External CUE sheets first, so we know which audio files they cover.
+    let (covered, from_cues) = scan_cue_sheets(lib, &listing, &seen, &mut counter, &mut progress)?;
+    let from_files = scan_audio_files(lib, &listing, &covered, &known, &mut counter, &mut progress)?;
+    mark_unseen_missing(lib, roots, &known, &seen)?;
+    progress(Progress { done: counter.total, total: counter.total, current: String::new() });
+    Ok(from_cues + from_files)
+}
+
+/// What a scan found on disc (or on the share).
+struct Listing {
+    /// (library root, file) for every audio file.
+    audio: Vec<(PathBuf, PathBuf)>,
+    /// (library root, file) for every CUE sheet.
+    cues: Vec<(PathBuf, PathBuf)>,
+    /// Modification times that came with the listing (SMB), saving a round
+    /// trip per file.
+    listed_mtime: HashMap<PathBuf, i64>,
+}
+
+impl Listing {
+    fn mtime_of(&self, p: &Path) -> i64 {
+        self.listed_mtime.get(p).copied().unwrap_or_else(|| mtime(p))
+    }
+}
+
+/// Files processed so far, for progress reports.
+struct Counter {
+    done: usize,
+    total: usize,
+}
+
+/// List every audio file and CUE sheet under the roots. A root that can't be
+/// read is logged and skipped, so its songs are marked missing rather than
+/// the whole scan failing.
+fn list_files(roots: &[PathBuf], progress: &mut impl FnMut(Progress)) -> Listing {
+    let mut listing = Listing { audio: Vec::new(), cues: Vec::new(), listed_mtime: HashMap::new() };
     for root in roots {
         let mut files: Vec<PathBuf> = Vec::new();
         if vfs::kind(root) == vfs::Kind::Smb {
@@ -54,59 +97,65 @@ pub fn scan(lib: &mut Library, roots: &[PathBuf], mut progress: impl FnMut(Progr
                 log::warn!("{}: {e}", root.display());
             }
             for (p, mt) in v {
-                listed_mtime.insert(p.clone(), mt);
+                listing.listed_mtime.insert(p.clone(), mt);
                 files.push(p);
             }
         } else {
-            for e in WalkDir::new(root).follow_links(true).into_iter().filter_map(|e| e.ok()) {
-                if e.file_type().is_file() {
-                    files.push(e.path().to_path_buf());
+            for entry in WalkDir::new(root).follow_links(true) {
+                match entry {
+                    Ok(e) if e.file_type().is_file() => files.push(e.into_path()),
+                    Ok(_) => {}
+                    // An unreadable folder or a broken link: skip it, but say so.
+                    Err(e) => log::warn!("scanning {}: {e}", root.display()),
                 }
             }
         }
         for p in files {
-            let ext = ext_of(&p);
-            if ext == "cue" {
-                cues.push((root.clone(), p));
+            let ext = extension_lower(&p);
+            if ext == CUE_EXTENSION {
+                listing.cues.push((root.clone(), p));
             } else if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
-                audio.push((root.clone(), p));
+                listing.audio.push((root.clone(), p));
             }
         }
     }
-    let mtime_of = |p: &Path| listed_mtime.get(p).copied().unwrap_or_else(|| mtime(p));
+    listing
+}
 
-    // Known mtimes, to skip unchanged files.
-    let mut known: HashMap<String, i64> = HashMap::new();
-    {
-        let mut st = lib.conn.prepare("SELECT path, MAX(mtime) FROM tracks GROUP BY path")?;
-        for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))))?.flatten() {
-            known.insert(r.0, r.1);
-        }
-    }
+/// The modification time recorded for each file in the library, used to
+/// skip files that haven't changed.
+fn known_mtimes(lib: &Library) -> Result<HashMap<String, i64>> {
+    let mut st = lib.conn.prepare("SELECT path, MAX(mtime) FROM tracks GROUP BY path")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
 
-    // Files seen on disc this time. Anything known under these folders but not
-    // seen is marked missing at the end (not up front, so the library never
-    // looks empty while a background scan runs).
-    let seen: HashSet<String> = audio.iter().map(|(_, p)| p.to_string_lossy().into_owned()).collect();
-
-    let total = audio.len() + cues.len();
-    let mut done = 0;
-    let mut covered: HashSet<PathBuf> = HashSet::new();
+/// Add the tracks of every CUE sheet. Returns the audio files the sheets
+/// cover (so they aren't also added as single tracks) and how many tracks
+/// were added.
+fn scan_cue_sheets(
+    lib: &mut Library,
+    listing: &Listing,
+    seen: &HashSet<String>,
+    counter: &mut Counter,
+    progress: &mut impl FnMut(Progress),
+) -> Result<(HashSet<PathBuf>, usize)> {
+    let mut covered = HashSet::new();
     let mut added = 0;
-
-    // External CUE sheets first so we know which audio files they cover.
-    for (root, cue_path) in &cues {
-        done += 1;
-        progress(Progress { done, total, current: cue_path.display().to_string() });
-        let Ok(bytes) = vfs::read(cue_path) else { continue };
+    for (root, cue_path) in &listing.cues {
+        counter.done += 1;
+        progress(Progress { done: counter.done, total: counter.total, current: cue_path.display().to_string() });
+        let bytes = match vfs::read(cue_path) {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!("skipping {}: {e:#}", cue_path.display());
+                continue;
+            }
+        };
         let sheet = cue::parse(&cue::decode_text(&bytes));
         let dir = cue_path.parent().unwrap_or(Path::new("/"));
-        let resolved = cue::resolve(&sheet, dir, None);
-        if resolved.is_empty() {
-            continue;
-        }
         let mut file_cache: HashMap<PathBuf, Option<Track>> = HashMap::new();
-        for rt in &resolved {
+        for rt in &cue::resolve(&sheet, dir, None) {
             let present =
                 if vfs::is_remote(&rt.audio_path) { seen.contains(&*rt.audio_path.to_string_lossy()) } else { rt.audio_path.exists() };
             if !present {
@@ -116,32 +165,48 @@ pub fn scan(lib: &mut Library, roots: &[PathBuf], mut progress: impl FnMut(Progr
             covered.insert(rt.audio_path.clone());
             let base = file_cache
                 .entry(rt.audio_path.clone())
-                .or_insert_with(|| read_file_at(&rt.audio_path, root, mtime_of(&rt.audio_path)).ok().map(|x| x.0))
+                .or_insert_with(|| match read_file_at(&rt.audio_path, root, listing.mtime_of(&rt.audio_path)) {
+                    Ok((t, _)) => Some(t),
+                    Err(e) => {
+                        log::warn!("skipping {}: {e:#}", rt.audio_path.display());
+                        None
+                    }
+                })
                 .clone();
             let Some(base) = base else { continue };
-            let t = cue_track(&base, &sheet, rt, Some(cue_path));
-            lib.upsert(&t)?;
+            lib.upsert(&cue_track(&base, &sheet, rt, Some(cue_path)))?;
             added += 1;
         }
     }
+    Ok((covered, added))
+}
 
+/// Add or update every audio file not covered by a CUE sheet, skipping
+/// unchanged ones. All in one transaction, which is much faster in SQLite.
+fn scan_audio_files(
+    lib: &mut Library,
+    listing: &Listing,
+    covered: &HashSet<PathBuf>,
+    known: &HashMap<String, i64>,
+    counter: &mut Counter,
+    progress: &mut impl FnMut(Progress),
+) -> Result<usize> {
+    let mut added = 0;
     let tx = lib.conn.transaction()?;
-    for (root, path) in &audio {
-        done += 1;
-        if done % 25 == 0 {
-            progress(Progress { done, total, current: path.display().to_string() });
+    for (root, path) in &listing.audio {
+        counter.done += 1;
+        // Remote files are slow, so each one is reported; local ones in batches.
+        if counter.done.is_multiple_of(PROGRESS_EVERY_FILES) || vfs::is_remote(path) {
+            progress(Progress { done: counter.done, total: counter.total, current: path.display().to_string() });
         }
         if covered.contains(path) {
             continue;
         }
         let key = path.to_string_lossy().into_owned();
-        let mt = mtime_of(path);
+        let mt = listing.mtime_of(path);
         if known.get(&key) == Some(&mt) {
             tx.execute("UPDATE tracks SET present=1 WHERE path=?1", [&key])?;
             continue;
-        }
-        if vfs::is_remote(path) {
-            progress(Progress { done, total, current: path.display().to_string() });
         }
         match read_file_at(path, root, mt) {
             Ok((base, sheet)) => {
@@ -160,7 +225,11 @@ pub fn scan(lib: &mut Library, roots: &[PathBuf], mut progress: impl FnMut(Progr
         }
     }
     tx.commit()?;
+    Ok(added)
+}
 
+/// Mark songs under the scanned roots that weren't found this time as missing.
+fn mark_unseen_missing(lib: &mut Library, roots: &[PathBuf], known: &HashMap<String, i64>, seen: &HashSet<String>) -> Result<()> {
     let tx = lib.conn.transaction()?;
     for root in roots {
         let mut prefix = root.to_string_lossy().into_owned();
@@ -172,8 +241,7 @@ pub fn scan(lib: &mut Library, roots: &[PathBuf], mut progress: impl FnMut(Progr
         }
     }
     tx.commit()?;
-    progress(Progress { done: total, total, current: String::new() });
-    Ok(added)
+    Ok(())
 }
 
 /// Read tags and stream properties for a single file.
@@ -195,7 +263,7 @@ fn read_file_at(path: &Path, root: &Path, mtime: i64) -> Result<(Track, Option<S
         let y = if y.is_empty() { get(ItemKey::RecordingDate) } else { y };
         y.get(..4).and_then(|s| s.parse::<i32>().ok())
     };
-    let ext = ext_of(path);
+    let ext = extension_lower(path);
     let codec = match ext.as_str() {
         "m4a" | "mp4" | "alac" => {
             if props.bit_depth().is_some() {
@@ -277,7 +345,7 @@ fn embedded_cues(path: &Path, base: &Track, sheet_tag: Option<String>) -> Vec<Tr
         }
     }
     // (Native FLAC cue blocks need a second pass over the file: local only.)
-    if ext_of(path) == "flac" && !vfs::is_remote(path) {
+    if extension_lower(path) == "flac" && !vfs::is_remote(path) {
         if let Ok((format, _)) = crate::audio::decoder::open_format(path) {
             let rate = base.sample_rate.max(1) as u64;
             let mut points: Vec<(u32, u64)> = format.cues().iter().map(|c| (c.index, c.start_ts)).collect();

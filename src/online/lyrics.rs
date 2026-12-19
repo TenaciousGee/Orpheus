@@ -2,11 +2,26 @@
 // Copyright (C) 2026 The Orpheus contributors
 
 //! Lyrics: sidecar `.lrc` files, embedded tags, cache, and LRCLIB lookup.
+//!
+//! Local sources are tried first (sidecar, then tags, then the cache); LRCLIB
+//! is only asked when the user enables it or presses search.
 
+use crate::config::Cache;
 use crate::model::Track;
-use anyhow::{anyhow, Result};
-use std::hash::{Hash, Hasher};
+use crate::util::MS_PER_SEC;
+use anyhow::{anyhow, Context, Result};
 use std::path::PathBuf;
+
+const LRCLIB_GET_URL: &str = "https://lrclib.net/api/get";
+const LRCLIB_SEARCH_URL: &str = "https://lrclib.net/api/search";
+const HTTP_NOT_FOUND: u16 = 404;
+const MS_PER_MIN: u64 = 60_000;
+
+/// Shown in the lyrics pane as where the words came from.
+pub const SOURCE_SIDECAR: &str = "Local .lrc";
+pub const SOURCE_EMBEDDED: &str = "Embedded";
+pub const SOURCE_LRCLIB: &str = "LRCLIB";
+pub const SOURCE_LRCLIB_CACHED: &str = "LRCLIB (cached)";
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Lyrics {
@@ -21,6 +36,7 @@ impl Lyrics {
         self.synced.is_empty() && self.plain.trim().is_empty()
     }
 
+    /// The lyric lines as shown, without timestamps.
     pub fn lines(&self) -> Vec<String> {
         if self.synced.is_empty() {
             self.plain.lines().map(|s| s.to_string()).collect()
@@ -80,21 +96,20 @@ fn parse_stamp(s: &str) -> Option<u64> {
     let m: u64 = m.trim().parse().ok()?;
     let (sec, frac) = rest.split_once(['.', ':']).unwrap_or((rest, "0"));
     let sec: u64 = sec.trim().parse().ok()?;
+    // Tenths, hundredths or thousandths of a second.
     let frac_ms = match frac.len() {
         1 => frac.parse::<u64>().ok()? * 100,
         2 => frac.parse::<u64>().ok()? * 10,
         _ => frac.get(..3)?.parse::<u64>().ok()?,
     };
-    Some(m * 60_000 + sec * 1000 + frac_ms)
+    Some(m * MS_PER_MIN + sec * MS_PER_SEC + frac_ms)
 }
 
 fn cache_file(t: &Track) -> PathBuf {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    t.display_artist().to_lowercase().hash(&mut h);
-    t.display_title().to_lowercase().hash(&mut h);
-    crate::config::cache_dir().join("lyrics").join(format!("{:016x}.lrc", h.finish()))
+    crate::config::cache_file(Cache::Lyrics, (t.display_artist().to_lowercase(), t.display_title().to_lowercase()), "lrc")
 }
 
+/// Lyrics from a sidecar .lrc file or the file's tags, without going online.
 pub fn local(t: &Track) -> Option<Lyrics> {
     // Sidecar .lrc (for CUE tracks try "<stem> - NN.lrc" too).
     let stem = t.path.with_extension("lrc");
@@ -107,7 +122,7 @@ pub fn local(t: &Track) -> Option<Lyrics> {
     for c in candidates.into_iter().filter(|_| sidecars) {
         if let Ok(bytes) = crate::vfs::read(&c) {
             let mut l = parse_lrc(&crate::cue::decode_text(&bytes));
-            l.source = "Local .lrc".into();
+            l.source = SOURCE_SIDECAR.into();
             if !l.is_empty() {
                 return Some(l);
             }
@@ -119,7 +134,7 @@ pub fn local(t: &Track) -> Option<Lyrics> {
             for tag in tagged.tags() {
                 if let Some(s) = tag.get_string(&ItemKey::Lyrics) {
                     let mut l = parse_lrc(s);
-                    l.source = "Embedded".into();
+                    l.source = SOURCE_EMBEDDED.into();
                     if !l.is_empty() {
                         return Some(l);
                     }
@@ -130,45 +145,54 @@ pub fn local(t: &Track) -> Option<Lyrics> {
     let c = cache_file(t);
     std::fs::read_to_string(c).ok().map(|s| {
         let mut l = parse_lrc(&s);
-        l.source = "LRCLIB (cached)".into();
+        l.source = SOURCE_LRCLIB_CACHED.into();
         l
     })
 }
 
-/// Query LRCLIB and cache the result.
-pub fn fetch(t: &Track) -> Result<Lyrics> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(10))
-        .user_agent(concat!("Orpheus/", env!("CARGO_PKG_VERSION")))
-        .build();
+/// LRCLIB's record for a track: an exact match on artist, title, album and
+/// length, or, if there's none, the best match on artist and title.
+fn lrclib_record(t: &Track) -> Result<serde_json::Value> {
+    let agent = crate::net::web();
     let artist = t.display_artist();
     let title = t.display_title();
-    let dur = (t.duration_ms / 1000).to_string();
+    let secs = (t.duration_ms / MS_PER_SEC).to_string();
     let exact = agent
-        .get("https://lrclib.net/api/get")
+        .get(LRCLIB_GET_URL)
         .query("artist_name", artist)
         .query("track_name", &title)
         .query("album_name", &t.album)
-        .query("duration", &dur)
+        .query("duration", &secs)
         .call();
-    let v: serde_json::Value = match exact {
-        Ok(r) => r.into_json()?,
-        Err(_) => {
+    match exact {
+        Ok(r) => Ok(r.into_json()?),
+        // Not found exactly: try the looser search. Other errors (offline,
+        // server trouble) are reported as they are.
+        Err(ureq::Error::Status(HTTP_NOT_FOUND, _)) => {
             let list: serde_json::Value =
-                agent.get("https://lrclib.net/api/search").query("artist_name", artist).query("track_name", &title).call()?.into_json()?;
-            list.as_array().and_then(|a| a.first().cloned()).ok_or_else(|| anyhow!("no lyrics found"))?
+                agent.get(LRCLIB_SEARCH_URL).query("artist_name", artist).query("track_name", &title).call()?.into_json()?;
+            list.as_array().and_then(|a| a.first().cloned()).ok_or_else(|| anyhow!("no lyrics found"))
         }
-    };
-    let text = v["syncedLyrics"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| v["plainLyrics"].as_str())
-        .ok_or_else(|| anyhow!("no lyrics found"))?;
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Synced lyrics if LRCLIB has them, otherwise plain.
+fn lyrics_text(record: &serde_json::Value) -> Option<&str> {
+    record["syncedLyrics"].as_str().filter(|s| !s.is_empty()).or_else(|| record["plainLyrics"].as_str()).filter(|s| !s.is_empty())
+}
+
+/// Query LRCLIB and cache the result.
+pub fn fetch(t: &Track) -> Result<Lyrics> {
+    let record = lrclib_record(t)?;
+    let text = lyrics_text(&record).ok_or_else(|| anyhow!("no lyrics found"))?;
     let c = cache_file(t);
-    let _ = std::fs::create_dir_all(c.parent().unwrap());
-    let _ = std::fs::write(&c, text);
+    // Not being able to cache isn't a reason to withhold the lyrics.
+    if let Err(e) = std::fs::write(&c, text).with_context(|| format!("caching lyrics in {}", c.display())) {
+        log::warn!("{e:#}");
+    }
     let mut l = parse_lrc(text);
-    l.source = "LRCLIB".into();
+    l.source = SOURCE_LRCLIB.into();
     Ok(l)
 }
 
@@ -182,6 +206,15 @@ mod tests {
         assert_eq!(l.synced, vec![(1500, "One".into()), (3000, "Two".into()), (10000, "Two".into())]);
         assert_eq!(l.current_line(2000), Some(0));
         assert_eq!(l.current_line(500), None);
+    }
+
+    #[test]
+    fn prefers_synced_lyrics() {
+        let v = serde_json::json!({"syncedLyrics": "[00:01.00]a", "plainLyrics": "a"});
+        assert_eq!(lyrics_text(&v), Some("[00:01.00]a"));
+        let v = serde_json::json!({"syncedLyrics": "", "plainLyrics": "a"});
+        assert_eq!(lyrics_text(&v), Some("a"));
+        assert_eq!(lyrics_text(&serde_json::json!({})), None);
     }
 
     #[test]

@@ -11,6 +11,11 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
     "ape", "mpc",
 ];
 
+/// Does the file's extension say it's a format Orpheus plays?
+pub fn is_audio_file(p: &std::path::Path) -> bool {
+    AUDIO_EXTENSIONS.contains(&crate::util::extension_lower(p).as_str())
+}
+
 pub type TrackId = i64;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -61,6 +66,7 @@ pub struct Track {
 }
 
 impl Track {
+    /// The artist to show: the track artist, else the album artist, else "Unknown Artist".
     pub fn display_artist(&self) -> &str {
         if !self.artist.is_empty() {
             &self.artist
@@ -71,6 +77,7 @@ impl Track {
         }
     }
 
+    /// The title to show: the tag, else the file name.
     pub fn display_title(&self) -> String {
         if self.title.is_empty() {
             self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
@@ -79,6 +86,7 @@ impl Track {
         }
     }
 
+    /// The artist the library tree files this track under (album artist first, so compilations stay together).
     pub fn group_artist(&self) -> &str {
         if !self.album_artist.is_empty() {
             &self.album_artist
@@ -87,6 +95,7 @@ impl Track {
         }
     }
 
+    /// "FLAC 24/96" style label for the track list.
     pub fn format_badge(&self) -> String {
         let mut s = self.codec.to_uppercase();
         if let Some(b) = self.bits {
@@ -101,25 +110,15 @@ impl Track {
     }
 }
 
-pub fn khz(rate: u32) -> String {
-    if rate % 1000 == 0 {
-        format!("{}", rate / 1000)
-    } else {
-        format!("{:.1}", rate as f32 / 1000.0)
-    }
-}
+pub const HZ_PER_KHZ: u32 = 1_000;
 
-pub fn fmt_time(ms: u64) -> String {
-    let s = ms / 1000;
-    if s >= 3600 {
-        format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+/// A sample rate in kHz as people write it: "44.1", "96".
+pub fn khz(rate_hz: u32) -> String {
+    if rate_hz.is_multiple_of(HZ_PER_KHZ) {
+        format!("{}", rate_hz / HZ_PER_KHZ)
     } else {
-        format!("{}:{:02}", s / 60, s % 60)
+        format!("{:.1}", rate_hz as f32 / HZ_PER_KHZ as f32)
     }
-}
-
-pub fn now_unix() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -128,6 +127,17 @@ pub enum RepeatMode {
     Off,
     All,
     One,
+}
+
+impl RepeatMode {
+    /// The repeat button cycles Off, All, One, Off.
+    pub fn next(self) -> RepeatMode {
+        match self {
+            RepeatMode::Off => RepeatMode::All,
+            RepeatMode::All => RepeatMode::One,
+            RepeatMode::One => RepeatMode::Off,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

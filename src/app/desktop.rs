@@ -5,6 +5,15 @@
 //! desktop's media widget, media keys, lock screen or phone (KDE Connect).
 
 use super::*;
+use crate::online::upnp::TransportState;
+
+/// MPRIS speaks microseconds; Orpheus keeps milliseconds.
+const US_PER_MS: i64 = 1_000;
+/// Desktop media controls are updated at most this often.
+const MPRIS_UPDATE_INTERVAL_MS: u64 = 200;
+/// A seek past the end lands this far before it instead, so the track
+/// still finishes normally.
+const SEEK_END_MARGIN_MS: u64 = 500;
 use crate::mpris::{Command, Mpris, State};
 
 impl App {
@@ -20,7 +29,7 @@ impl App {
         for c in cmds {
             self.mpris_command(c);
         }
-        if self.mpris.is_none() || self.mpris_last.elapsed() < Duration::from_millis(200) {
+        if self.mpris.is_none() || self.mpris_last.elapsed() < Duration::from_millis(MPRIS_UPDATE_INTERVAL_MS) {
             return;
         }
         self.mpris_last = Instant::now();
@@ -43,7 +52,7 @@ impl App {
             Command::Previous => self.prev(),
             Command::Seek(off) => {
                 let (pos, dur) = self.position_and_duration();
-                let target = (pos as i64 + off / 1000).clamp(0, dur.saturating_sub(500) as i64) as u64;
+                let target = (pos as i64 + off / US_PER_MS).clamp(0, dur.saturating_sub(SEEK_END_MARGIN_MS) as i64) as u64;
                 self.seek_ms(target);
             }
             Command::SetPosition(id, us) => {
@@ -74,12 +83,12 @@ impl App {
                 self.after_queue_change();
             }
             Command::Raise => {
-                let _ = self.ui.show();
+                crate::util::log_failure("raising the window", self.ui.show());
                 self.ui.window().set_minimized(false);
             }
             Command::Quit => {
                 self.shutdown();
-                let _ = slint::quit_event_loop();
+                crate::util::log_failure("quit", slint::quit_event_loop());
             }
         }
     }
@@ -120,12 +129,12 @@ impl App {
                 s.album_artists = vec![t.album_artist.clone()];
             }
             s.track_number = t.track_no.map(|n| n as i32);
-            s.length_us = dur as i64 * 1000;
+            s.length_us = dur as i64 * US_PER_MS;
             s.art_url = self.mpris_art.clone();
             s.url = url::Url::from_file_path(&t.path).map(|u| u.to_string()).unwrap_or_default();
-            s.rating = Some(t.rating as f64 / 5.0);
+            s.rating = Some(f64::from(t.rating) / f64::from(crate::library::MAX_RATING_STARS));
         }
-        (s, pos as i64 * 1000)
+        (s, pos as i64 * US_PER_MS)
     }
 
     fn position_and_duration(&self) -> (u64, u64) {
@@ -146,7 +155,7 @@ impl App {
 
     pub(super) fn is_paused(&self) -> bool {
         if self.remote_tx.is_some() {
-            self.remote_state.state == "PAUSED_PLAYBACK"
+            self.remote_state.state == TransportState::Paused
         } else {
             self.engine.shared.paused.load(Ordering::Relaxed)
         }
@@ -161,7 +170,7 @@ impl App {
         if self.mpris.is_none() {
             return;
         }
-        let dir = crate::config::cache_dir().join("mpris");
+        let dir = crate::config::cache_folder(crate::config::Cache::MediaControlArt);
         let path = dir.join(format!("{id}.png"));
         self.mpris_art = match &art {
             Some(_) => url::Url::from_file_path(&path).map(|u| u.to_string()).unwrap_or_default(),
@@ -169,22 +178,27 @@ impl App {
         };
         if let Some((w, h, px)) = art {
             std::thread::spawn(move || {
-                let _ = std::fs::create_dir_all(&dir);
-                // Keep only the current cover.
-                if let Ok(rd) = std::fs::read_dir(&dir) {
-                    for e in rd.flatten() {
-                        if e.path() != path {
-                            let _ = std::fs::remove_file(e.path());
-                        }
-                    }
-                }
-                if let Some(img) = image::RgbaImage::from_raw(w, h, px) {
-                    let tmp = path.with_extension("tmp");
-                    if img.save_with_format(&tmp, image::ImageFormat::Png).is_ok() {
-                        let _ = std::fs::rename(&tmp, &path);
-                    }
+                if let Err(e) = write_media_control_art(&dir, &path, w, h, px) {
+                    log::warn!("cover for media controls: {e:#}");
                 }
             });
         }
     }
+}
+
+/// Save the current cover as a PNG for the desktop's media controls,
+/// removing older ones. Written to a temporary name first, so the desktop
+/// never reads a half-written file.
+fn write_media_control_art(dir: &std::path::Path, path: &std::path::Path, w: u32, h: u32, px: Vec<u8>) -> anyhow::Result<()> {
+    use anyhow::Context;
+    for e in std::fs::read_dir(dir)?.flatten() {
+        if e.path() != path {
+            std::fs::remove_file(e.path()).with_context(|| format!("removing {}", e.path().display()))?;
+        }
+    }
+    let img = image::RgbaImage::from_raw(w, h, px).context("cover has the wrong size")?;
+    let tmp = path.with_extension("tmp");
+    img.save_with_format(&tmp, image::ImageFormat::Png).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
+    Ok(())
 }

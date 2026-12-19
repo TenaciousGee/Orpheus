@@ -17,6 +17,11 @@ use zbus::blocking::Connection;
 use zbus::interface;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
+/// Volume changes smaller than this aren't announced.
+const VOLUME_EPSILON: f64 = 1e-4;
+/// A position this far from where steady playback would be is a seek, and
+/// is announced with the Seeked signal (normal progress never is).
+const SEEK_DETECT_US: i64 = 1_500_000;
 const PATH: &str = "/org/mpris/MediaPlayer2";
 const ROOT_IFACE: &str = "org.mpris.MediaPlayer2";
 const PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
@@ -80,10 +85,10 @@ struct Root {
 #[interface(name = "org.mpris.MediaPlayer2")]
 impl Root {
     fn raise(&self) {
-        let _ = self.tx.send(Command::Raise);
+        crate::util::send_or_drop(&self.tx, Command::Raise);
     }
     fn quit(&self) {
-        let _ = self.tx.send(Command::Quit);
+        crate::util::send_or_drop(&self.tx, Command::Quit);
     }
     #[zbus(property)]
     fn can_raise(&self) -> bool {
@@ -127,29 +132,29 @@ struct Player {
 #[interface(name = "org.mpris.MediaPlayer2.Player")]
 impl Player {
     fn next(&self) {
-        let _ = self.tx.send(Command::Next);
+        crate::util::send_or_drop(&self.tx, Command::Next);
     }
     fn previous(&self) {
-        let _ = self.tx.send(Command::Previous);
+        crate::util::send_or_drop(&self.tx, Command::Previous);
     }
     fn pause(&self) {
-        let _ = self.tx.send(Command::Pause);
+        crate::util::send_or_drop(&self.tx, Command::Pause);
     }
     fn play_pause(&self) {
-        let _ = self.tx.send(Command::PlayPause);
+        crate::util::send_or_drop(&self.tx, Command::PlayPause);
     }
     fn stop(&self) {
-        let _ = self.tx.send(Command::Stop);
+        crate::util::send_or_drop(&self.tx, Command::Stop);
     }
     fn play(&self) {
-        let _ = self.tx.send(Command::Play);
+        crate::util::send_or_drop(&self.tx, Command::Play);
     }
     fn seek(&self, offset: i64) {
-        let _ = self.tx.send(Command::Seek(offset));
+        crate::util::send_or_drop(&self.tx, Command::Seek(offset));
     }
     fn set_position(&self, track_id: ObjectPath<'_>, position: i64) {
         if let Some(id) = parse_track_path(track_id.as_str()) {
-            let _ = self.tx.send(Command::SetPosition(id, position));
+            crate::util::send_or_drop(&self.tx, Command::SetPosition(id, position));
         }
     }
     fn open_uri(&self, _uri: &str) {}
@@ -174,7 +179,7 @@ impl Player {
     }
     #[zbus(property)]
     fn set_loop_status(&self, v: String) {
-        let _ = self.tx.send(Command::Loop(v));
+        crate::util::send_or_drop(&self.tx, Command::Loop(v));
     }
     #[zbus(property)]
     fn rate(&self) -> f64 {
@@ -188,7 +193,7 @@ impl Player {
     }
     #[zbus(property)]
     fn set_shuffle(&self, v: bool) {
-        let _ = self.tx.send(Command::Shuffle(v));
+        crate::util::send_or_drop(&self.tx, Command::Shuffle(v));
     }
     #[zbus(property)]
     fn metadata(&self) -> HashMap<String, OwnedValue> {
@@ -200,7 +205,7 @@ impl Player {
     }
     #[zbus(property)]
     fn set_volume(&self, v: f64) {
-        let _ = self.tx.send(Command::Volume(v.clamp(0.0, 1.0)));
+        crate::util::send_or_drop(&self.tx, Command::Volume(v.clamp(0.0, 1.0)));
     }
     /// Read on demand, so not announced as it changes (as MPRIS intends).
     #[zbus(property(emits_changed_signal = "false"))]
@@ -344,7 +349,7 @@ impl Mpris {
                 let md = metadata(new);
                 c.insert("Metadata", owned(Value::from(md)));
             }
-            if (old.volume - new.volume).abs() > 1e-4 {
+            if (old.volume - new.volume).abs() > VOLUME_EPSILON {
                 c.insert("Volume", owned(Value::from(new.volume)));
             }
             if old.shuffle != new.shuffle {
@@ -376,8 +381,10 @@ impl Mpris {
         }
         // Tell the desktop about jumps in position (seeks), not normal progress.
         let expected = self.last_pos.0 + if playing { self.last_pos.1.elapsed().as_micros() as i64 } else { 0 };
-        if (position_us - expected).abs() > 1_500_000 {
-            let _ = self.conn.emit_signal(None::<&str>, PATH, PLAYER_IFACE, "Seeked", &(position_us,));
+        if (position_us - expected).abs() > SEEK_DETECT_US {
+            if let Err(e) = self.conn.emit_signal(None::<&str>, PATH, PLAYER_IFACE, "Seeked", &(position_us,)) {
+                log::debug!("mpris: Seeked signal: {e}");
+            }
         }
         self.last_pos = (position_us, std::time::Instant::now());
     }

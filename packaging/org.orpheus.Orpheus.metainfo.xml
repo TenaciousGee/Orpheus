@@ -5,14 +5,47 @@
   <summary>Audiophile music player with gapless, bit-perfect playback</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
+  <developer id="io.github.tenaciousgee">
+    <name>The Orpheus contributors</name>
+  </developer>
   <launchable type="desktop-id">org.orpheus.Orpheus.desktop</launchable>
+  <url type="homepage">https://github.com/TenaciousGee/Orpheus</url>
+  <url type="bugtracker">https://github.com/TenaciousGee/Orpheus/issues</url>
+  <url type="vcs-browser">https://github.com/TenaciousGee/Orpheus</url>
   <description>
     <p>Orpheus plays FLAC, MP3, AAC, ALAC, Vorbis, Opus, WavPack, WAV and AIFF with gapless,
-    bit-perfect output, CUE sheet support and ReplayGain. It has a searchable library,
-    playlists, auto-playlists, a play queue and mood or genre mixes, plus detachable
-    spectrum, spectrogram, oscilloscope and meter visualisations, synced lyrics and
-    streaming to Sonos and UPnP players.</p>
+    bit-perfect output, CUE sheet support and ReplayGain.</p>
+    <p>One searchable library brings together your music folders, Plex and other DLNA media
+    servers, and SMB network shares. It has playlists, auto-playlists and a play queue,
+    synced lyrics, tag editing, an equaliser with crossfeed and LADSPA plugins, and streaming
+    to Sonos and other UPnP players, including Sonos room grouping.</p>
+    <p>Detachable visualisers include a spectrum, a radial spectrum, a spectrogram, an
+    oscilloscope, peak meters and vintage needle VU meters, all styled by themes modelled on
+    classic hi-fi equipment.</p>
   </description>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/TenaciousGee/Orpheus/v1.0.0/docs/orpheus.png</image>
+      <caption>Playing a FLAC with lyrics and visualisations</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/TenaciousGee/Orpheus/v1.0.0/docs/themes.png</image>
+      <caption>Themes</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/TenaciousGee/Orpheus/v1.0.0/docs/sonos.png</image>
+      <caption>Choosing network players</caption>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="1.0.0" date="2026-12-18">
+      <url type="details">https://github.com/TenaciousGee/Orpheus/releases/tag/v1.0.0</url>
+      <description>
+        <p>First stable release.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1"/>
   <categories>
     <category>AudioVideo</category>
     <category>Audio</category>

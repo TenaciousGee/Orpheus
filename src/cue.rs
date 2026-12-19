@@ -59,19 +59,24 @@ pub fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
+/// CD audio is addressed in frames of 1/75 second (588 samples at 44.1 kHz).
+pub const CD_FRAMES_PER_SEC: u64 = 75;
+const SECS_PER_MIN: u64 = 60;
+
 fn frames_from_msf(s: &str) -> Option<u64> {
     let mut it = s.trim().split(':');
     let m: u64 = it.next()?.parse().ok()?;
     let sec: u64 = it.next()?.parse().ok()?;
     let f: u64 = it.next()?.parse().ok()?;
-    if sec >= 60 || f >= 75 {
+    if sec >= SECS_PER_MIN || f >= CD_FRAMES_PER_SEC {
         return None;
     }
-    Some((m * 60 + sec) * 75 + f)
+    Some((m * SECS_PER_MIN + sec) * CD_FRAMES_PER_SEC + f)
 }
 
+/// CD frames to whole milliseconds (rounded down).
 pub fn frames_to_ms(frames: u64) -> u64 {
-    frames * 1000 / 75
+    frames * crate::util::MS_PER_SEC / CD_FRAMES_PER_SEC
 }
 
 /// Split a CUE line into its command and arguments, honouring quotes.
@@ -105,6 +110,7 @@ fn parse_gain(s: &str) -> Option<f32> {
     s.trim().trim_end_matches("dB").trim_end_matches("db").trim().parse().ok()
 }
 
+/// Parse a CUE sheet. Unknown commands are ignored, as players commonly do.
 pub fn parse(text: &str) -> CueSheet {
     let mut sheet = CueSheet::default();
     let mut cur_file = String::new();
@@ -236,8 +242,7 @@ pub fn resolve_file(base_dir: &Path, name: &str) -> PathBuf {
         for e in rd {
             let p = e.path;
             let s = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-            let ext = p.extension().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if s == stem && crate::model::AUDIO_EXTENSIONS.contains(&ext.as_str()) {
+            if s == stem && crate::model::is_audio_file(&p) {
                 return p;
             }
         }

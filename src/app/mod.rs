@@ -12,7 +12,9 @@
 //! * `output`    - output routes/devices, network players, settings
 
 mod appearance;
+mod copy;
 mod desktop;
+mod keys;
 mod main_view;
 mod output;
 mod plicons;
@@ -27,10 +29,12 @@ mod tree;
 use crate::audio::analysis::{Analyser, Palette};
 use crate::audio::engine::{Cmd, Engine, Event, OutDevice, OutputInfo, PlayItem, Route};
 use crate::audio::{replaygain, waveform};
+use crate::config::NetSource;
 use crate::config::{Layout, Settings};
 use crate::library::{Library, PlaylistKind};
-use crate::model::{fmt_time, khz, PlaybackMode, RepeatMode, ReplayGainMode, Track, TrackId};
+use crate::model::{khz, PlaybackMode, RepeatMode, ReplayGainMode, Track, TrackId};
 use crate::online::lyrics::Lyrics;
+use crate::online::upnp::TransportState;
 use crate::online::upnp::{MediaServer, RemoteStatus, Renderer};
 use crate::online::{artwork, lyrics};
 use crate::playlist::{m3u, queue::PlayQueue};
@@ -72,6 +76,8 @@ enum Bg {
     SourceStatus(String, Result<usize, String>, Option<String>),
 }
 
+// Sent a few times per track, so the size of `Track` doesn't matter here.
+#[allow(clippy::large_enum_variant, reason = "low-traffic channel; boxing would only add noise")]
 enum RemoteCmd {
     Play(Track, Option<Track>),
     Pause,
@@ -106,11 +112,136 @@ fn scale(db: f32, points: &[f32]) -> f32 {
     1.0
 }
 
+/// Marked points on the meter faces (dB), evenly spaced on screen.
 const PEAK_SCALE: &[f32] = &[-60.0, -40.0, -20.0, -10.0, -3.0, 0.0];
 const VU_SCALE: &[f32] = &[-20.0, -10.0, -7.0, -5.0, -3.0, 0.0, 3.0];
+/// A VU meter's 0 VU sits 18 dB below digital full scale (the EBU R68
+/// alignment level), so -18 dBFS of sine reads 0 on the dial.
+const VU_REFERENCE_DBFS: f32 = 18.0;
+const VU_READOUT_FLOOR_DB: f32 = -60.0;
+/// Peak readouts at or below this show as minus infinity.
+const PEAK_READOUT_SILENT_DB: f32 = crate::audio::analysis::SILENCE_DB + 1.0;
+
+// Main loop timing.
+const MIN_FPS: u32 = 10;
+const MAX_FPS: u32 = 60;
+/// Longest frame step fed to the meter ballistics, so a stall (a dialog, a
+/// suspended laptop) doesn't make the needles jump.
+const MAX_FRAME_STEP_SECS: f32 = 0.2;
+/// How often to ask a network player where it is: quickly while its
+/// visuals are on screen, otherwise just often enough for the seek bar.
+const REMOTE_POLL_FAST_MS: u64 = 250;
+const REMOTE_POLL_SLOW_MS: u64 = 900;
+/// A poll that hasn't answered after this long is abandoned and retried.
+const REMOTE_POLL_STUCK_SECS: u64 = 5;
+/// The analyser assumes at least this rate, so a player that reports 0
+/// can't cause a division by zero.
+const MIN_ANALYSER_RATE_HZ: u32 = 8_000;
+
+/// A track counts as played (play count, last played) once it finishes, or
+/// after half its length or four minutes, whichever comes first. This is
+/// the rule Last.fm uses for scrobbling.
+const PLAYED_AFTER_MAX_MS: u64 = 240_000;
+/// "Previous" restarts the current track if it has played longer than this.
+const RESTART_INSTEAD_OF_PREVIOUS_MS: u64 = 3_000;
+
+// Sizes of images drawn in Rust (pixels, before display scaling).
+const WAVEFORM_SIZE_PX: (f32, f32) = (600.0, 36.0);
+const SCOPE_SIZE_PX: (usize, usize) = (480, 160);
+const RADIAL_MIN_PX: usize = 48;
+const RADIAL_MAX_PX: usize = 720;
+const RADIAL_DEFAULT_PX: [f32; 2] = [200.0, 300.0];
+const RADIAL_MIN_REPORTED_PX: f32 = 32.0;
+const NOW_PLAYING_ART_PX: u32 = 900;
+
+/// The smallest window the layout works at.
+const MIN_WINDOW_WIDTH_PX: f32 = 900.0;
+const MIN_WINDOW_HEIGHT_PX: f32 = 560.0;
+
+/// Background progress updates are throttled to these intervals so the UI
+/// thread isn't flooded.
+const SCAN_PROGRESS_INTERVAL_MS: u64 = 120;
+const SOURCE_PROGRESS_INTERVAL_MS: u64 = 200;
+/// How long a toast stays up.
+const TOAST_MS: u64 = 2_800;
+/// Sound page changes are saved once nothing has changed for this long
+/// (and only while the app is running normally, not after a stall).
+const DSP_SAVE_SETTLE_SECS: u64 = 2;
+const DSP_SAVE_ACTIVE_SECS: u64 = 1;
+/// A network player's volume is read back this often, to pick up changes
+/// made in its own app.
+const REMOTE_VOLUME_POLL_SECS: u64 = 3;
+
+/// The generation used for messages the network player's worker sends
+/// without being asked (errors), so they're never mistaken for stale replies.
+const REMOTE_GEN_UNSOLICITED: u64 = u64::MAX;
+
+/// Where playback is this frame, from the engine or a network player.
+struct PlaybackSnapshot {
+    remote: bool,
+    pos_ms: u64,
+    dur_ms: u64,
+    playing: bool,
+    paused: bool,
+}
+
+/// A spectrum analyser set up from the user's visualiser settings.
+fn analyser_for(v: &crate::config::VisualSettings) -> Analyser {
+    let mut analyser = Analyser::new(v.spectrum_bands as usize);
+    analyser.palette = Palette::from_name(&v.palette);
+    analyser.min_db = v.spectrum_min_db;
+    analyser.falloff_db_s = v.spectrum_falloff_db_per_s;
+    analyser.peak_hold_s = v.peak_hold_ms as f32 / crate::util::MS_PER_SEC as f32;
+    analyser
+}
+
+/// The shares that can be opened right now. Each one that can't is
+/// reported to the UI; its songs stay hidden until it's back.
+fn reachable_shares(shares: &[String], tx: &Sender<Bg>) -> Vec<String> {
+    let mut reachable = Vec::new();
+    for s in shares {
+        match crate::vfs::list_dir(std::path::Path::new(s)) {
+            Ok(_) => reachable.push(s.clone()),
+            Err(e) => crate::util::send_or_drop(tx, Bg::SourceStatus(s.clone(), Err(e.to_string()), None)),
+        }
+    }
+    reachable
+}
+
+/// Bring one media server's songs up to date. Returns how many were added.
+/// A server that can't be found has its songs hidden until it's back.
+fn sync_media_server(lib: &mut Library, source: &NetSource, tx: &Sender<Bg>) -> usize {
+    use crate::online::dlna;
+    let root = &source.root;
+    crate::util::send_or_drop(tx, Bg::ScanProgress(0, 0, copy::looking_for_source(&source.label)));
+    let Some(server) = dlna::locate(dlna::udn_of(root), &source.location) else {
+        crate::util::log_failure("mark offline", dlna::mark_offline(lib, root));
+        crate::util::send_or_drop(tx, Bg::SourceStatus(root.clone(), Err(copy::SERVER_UNREACHABLE.into()), None));
+        return 0;
+    };
+    let before = lib.count_in_root(root);
+    let mut last = Instant::now();
+    let r = dlna::sync(lib, &server, &mut |n| {
+        if last.elapsed() > Duration::from_millis(SOURCE_PROGRESS_INTERVAL_MS) {
+            last = Instant::now();
+            crate::util::send_or_drop(tx, Bg::ScanProgress(n, 0, copy::reading_source(&source.label, n)));
+        }
+    });
+    let location = Some(server.location.clone());
+    match r {
+        Ok(n) => {
+            crate::util::send_or_drop(tx, Bg::SourceStatus(root.clone(), Ok(n), location));
+            lib.count_in_root(root).saturating_sub(before) as usize
+        }
+        Err(e) => {
+            crate::util::send_or_drop(tx, Bg::SourceStatus(root.clone(), Err(copy::source_unreadable(format!("{e:#}"))), location));
+            0
+        }
+    }
+}
 
 fn queue_path() -> PathBuf {
-    crate::config::data_dir().join("queue.json")
+    crate::config::data_dir().join(crate::config::QUEUE_FILE)
 }
 
 pub struct App {
@@ -226,17 +357,31 @@ pub struct App {
     remote_started: Option<Instant>,
 }
 
+/// Connect a Slint callback to an `App` method, e.g.
+/// `on!(app, ui, on_stop, |a| a.stop())`. The closure receives the app,
+/// mutably borrowed, as `a`, followed by the callback's own arguments.
+macro_rules! on {
+    ($app:ident, $ui:ident, $method:ident, |$a:ident $(, $arg:ident : $t:ty)*| $body:expr) => {{
+        let app = $app.clone();
+        $ui.$method(move |$($arg: $t),*| {
+            #[allow(unused_mut)]
+            let mut $a = app.borrow_mut();
+            $body
+        });
+    }};
+}
+
 impl App {
-    pub fn new(ui: AppWindow) -> Rc<RefCell<App>> {
+    /// Build the app and connect it to the window. Fails only if the library
+    /// database can't be opened, as nothing else works without it.
+    pub fn new(ui: AppWindow) -> anyhow::Result<Rc<RefCell<App>>> {
         let settings = Settings::load();
-        let lib = Library::open_default().expect("cannot open library database");
+        let lib = anyhow::Context::with_context(Library::open_default(), || {
+            format!("opening the music library at {}", crate::library::db_path().display())
+        })?;
         let engine = Engine::start(settings.output.clone(), settings.volume);
         let (bg_tx, bg_rx) = crossbeam_channel::unbounded();
-        let mut analyser = Analyser::new(settings.visuals.spectrum_bands as usize);
-        analyser.palette = Palette::from_name(&settings.visuals.palette);
-        analyser.min_db = settings.visuals.spectrum_min_db;
-        analyser.falloff_db_s = settings.visuals.spectrum_falloff_db_per_s;
-        analyser.peak_hold_s = settings.visuals.peak_hold_ms as f32 / 1000.0;
+        let analyser = analyser_for(&settings.visuals);
         let mut queue = PlayQueue::load(&queue_path());
         queue.shuffle = settings.shuffle;
         queue.repeat = settings.repeat;
@@ -309,7 +454,7 @@ impl App {
             mpris_rx: None,
             mpris_art: String::new(),
             mpris_last: Instant::now(),
-            wave_size: (600.0, 36.0),
+            wave_size: WAVEFORM_SIZE_PX,
             remote_sought: None,
             scan_quiet: false,
             scan_before: 0,
@@ -344,187 +489,204 @@ impl App {
             remote_started: None,
         };
         let app = Rc::new(RefCell::new(app));
-        {
-            let mut a = app.borrow_mut();
-            a.ui.window().set_size(slint::LogicalSize::new(a.settings.window_width.max(900.0), a.settings.window_height.max(560.0)));
-            a.ui.set_layout_presets(ModelRc::from(Rc::new(VecModel::from(Layout::PRESETS.iter().map(ss).collect::<Vec<_>>()))));
-            a.push_custom_layouts();
-            a.init_theme();
-            a.init_mpris();
-            a.ui.set_app_version(env!("CARGO_PKG_VERSION").into());
-            a.ui.set_app_notice(crate::NOTICE.into());
-            a.load_plugin_descriptions();
-            a.apply_dsp();
-            a.init_sources();
-            a.apply_layout_to_ui();
-            a.push_transport_flags();
-            a.ui.set_volume(a.settings.volume);
-            a.ui.set_ffmpeg_ok(crate::audio::decoder::ffmpeg_available());
-            a.reload_library_tree();
-            a.refresh_playlist_tree();
-            a.refresh_main();
-            a.refresh_library_text();
-            a.update_volume_enabled();
-            a.push_output_target();
-            // Show what was playing last time (without starting playback).
-            if let Some(id) = a.queue.current_id() {
-                a.set_now(id);
-            }
-            if a.lib.count() == 0 && !a.settings.library_roots.is_empty() {
-                a.rescan();
-            } else {
-                // Pick up anything added, changed or removed since last time.
-                a.rescan_quietly();
-            }
-            // Look for players at start-up (always, if one was chosen last time).
-            if a.settings.network_renderers || !a.settings.network_player.is_empty() {
-                a.discover();
-            }
-        }
+        app.borrow_mut().restore_session();
         Self::wire(&app);
         Self::start_timer(&app);
-        app
+        Ok(app)
+    }
+
+    /// Put the window back as it was last time: size, layout, theme, library
+    /// views and the track that was playing (without starting it), then look
+    /// for library changes and network players in the background.
+    fn restore_session(&mut self) {
+        self.ui.window().set_size(slint::LogicalSize::new(
+            self.settings.window_width.max(MIN_WINDOW_WIDTH_PX),
+            self.settings.window_height.max(MIN_WINDOW_HEIGHT_PX),
+        ));
+        self.ui.set_layout_presets(ModelRc::from(Rc::new(VecModel::from(Layout::PRESETS.iter().map(ss).collect::<Vec<_>>()))));
+        self.push_custom_layouts();
+        self.init_theme();
+        self.init_mpris();
+        self.ui.set_app_version(env!("CARGO_PKG_VERSION").into());
+        self.ui.set_app_notice(crate::NOTICE.into());
+        self.load_plugin_descriptions();
+        self.apply_dsp();
+        self.init_sources();
+        self.apply_layout_to_ui();
+        self.push_transport_flags();
+        self.ui.set_volume(self.settings.volume);
+        self.ui.set_ffmpeg_ok(crate::audio::decoder::ffmpeg_available());
+        self.reload_library_tree();
+        self.refresh_playlist_tree();
+        self.refresh_main();
+        self.refresh_library_text();
+        self.update_volume_enabled();
+        self.push_output_target();
+        // Show what was playing last time (without starting playback).
+        if let Some(id) = self.queue.current_id() {
+            self.set_now(id);
+        }
+        if self.lib.count() == 0 && !self.settings.library_roots.is_empty() {
+            self.rescan();
+        } else {
+            // Pick up anything added, changed or removed since last time.
+            self.rescan_quietly();
+        }
+        // Look for players at start-up (always, if one was chosen last time).
+        if self.settings.network_renderers || !self.settings.network_player.is_empty() {
+            self.discover();
+        }
     }
 
     // ------------------------------------------------------------------
     // Wiring
 
+    /// Connect every UI callback to the app, grouped by area of the window.
     fn wire(app: &Rc<RefCell<App>>) {
-        let ui = app.borrow().ui.as_weak().unwrap();
-        macro_rules! on {
-            ($method:ident, |$a:ident $(, $arg:ident : $t:ty)*| $body:expr) => {{
-                let app = app.clone();
-                ui.$method(move |$($arg: $t),*| {
-                    #[allow(unused_mut)]
-                    let mut $a = app.borrow_mut();
-                    $body
-                });
-            }};
-        }
-        // Transport
-        on!(on_play_pause, |a| a.play_pause());
-        on!(on_stop, |a| a.stop());
-        on!(on_next, |a| a.next(true));
-        on!(on_prev, |a| a.prev());
-        on!(on_seek, |a, f: f32| a.seek(f));
-        on!(on_set_volume, |a, v: f32| a.set_volume(v));
-        on!(on_toggle_shuffle, |a| {
+        Self::wire_transport(app);
+        Self::wire_drag_and_drop(app);
+        Self::wire_trees(app);
+        Self::wire_main_panel(app);
+        Self::wire_now_playing(app);
+        Self::wire_layout_and_appearance(app);
+        Self::wire_settings(app);
+        Self::wire_dialogs(app);
+        Self::wire_window(app);
+    }
+
+    /// Play, pause, seek, volume, shuffle, repeat and the queue-led switch.
+    fn wire_transport(app: &Rc<RefCell<App>>) {
+        let ui = app.borrow().ui.clone_strong();
+        on!(app, ui, on_play_pause, |a| a.play_pause());
+        on!(app, ui, on_stop, |a| a.stop());
+        on!(app, ui, on_next, |a| a.next(true));
+        on!(app, ui, on_prev, |a| a.prev());
+        on!(app, ui, on_seek, |a, f: f32| a.seek(f));
+        on!(app, ui, on_set_volume, |a, v: f32| a.set_volume(v));
+        on!(app, ui, on_toggle_shuffle, |a| {
             let s = !a.queue.shuffle;
             a.queue.set_shuffle(s);
             a.settings.shuffle = s;
             a.after_queue_change();
         });
-        on!(on_cycle_repeat, |a| {
-            a.queue.repeat = match a.queue.repeat {
-                RepeatMode::Off => RepeatMode::All,
-                RepeatMode::All => RepeatMode::One,
-                RepeatMode::One => RepeatMode::Off,
-            };
+        on!(app, ui, on_cycle_repeat, |a| {
+            a.queue.repeat = a.queue.repeat.next();
             a.settings.repeat = a.queue.repeat;
             a.after_queue_change();
         });
-        on!(on_toggle_queue_led, |a| {
+        on!(app, ui, on_toggle_queue_led, |a| {
             a.mode = if a.mode == PlaybackMode::QueueLed { PlaybackMode::PlaylistLed } else { PlaybackMode::QueueLed };
             a.settings.playback_mode = a.mode;
             a.push_transport_flags();
-            let m = if a.mode == PlaybackMode::QueueLed {
-                "Queue-led: Play adds to your queue and starts it"
-            } else {
-                "Playlist-led: Play replaces the queue with the album or playlist"
-            };
-            a.toast(m);
+            let message = copy::playback_mode(a.mode);
+            a.toast(message);
             a.refresh_main();
         });
+    }
 
-        // Drag and drop
-        ui.on_make_drag(|s| slint::DataTransfer::from(s));
-        on!(on_drop_on_main, |a, d: slint::DataTransfer, idx: i32| a.drop_on_main(&d, idx.max(0) as usize));
-        on!(on_drop_on_playlist, |a, d: slint::DataTransfer, row: i32| a.drop_on_playlist(&d, row as usize));
-        on!(on_drop_on_tab, |a, d: slint::DataTransfer, to: i32| a.drop_on_tab(&d, to as usize));
-        on!(on_left_layout_changed, |a| a.read_left_layout());
+    /// Dragging tracks between the library, playlists, tabs and the main list.
+    fn wire_drag_and_drop(app: &Rc<RefCell<App>>) {
+        let ui = app.borrow().ui.clone_strong();
+        ui.on_make_drag(slint::DataTransfer::from);
+        on!(app, ui, on_drop_on_main, |a, d: slint::DataTransfer, idx: i32| a.drop_on_main(&d, idx.max(0) as usize));
+        on!(app, ui, on_drop_on_playlist, |a, d: slint::DataTransfer, row: i32| a.drop_on_playlist(&d, row as usize));
+        on!(app, ui, on_drop_on_tab, |a, d: slint::DataTransfer, to: i32| a.drop_on_tab(&d, to as usize));
+        on!(app, ui, on_left_layout_changed, |a| a.read_left_layout());
+    }
 
-        // Trees
-        on!(on_lib_filter_chosen, |a, i: i32| {
+    /// The library and playlist trees on the left.
+    fn wire_trees(app: &Rc<RefCell<App>>) {
+        let ui = app.borrow().ui.clone_strong();
+        on!(app, ui, on_lib_filter_chosen, |a, i: i32| {
             a.lib_filter = i as usize;
             a.ui.set_lib_filter(i);
             a.reload_library_tree();
         });
-        on!(on_lib_filter_edited, |a, t: SharedString| {
+        on!(app, ui, on_lib_filter_edited, |a, t: SharedString| {
             a.lib_text = t.to_string();
             a.reload_library_tree();
         });
-        on!(on_tree_click, |a, p: SharedString, i: i32, c: bool, s: bool| a.tree_click(&p, i as usize, c, s));
-        on!(on_tree_toggle, |a, p: SharedString, i: i32| a.tree_toggle(&p, i as usize));
-        on!(on_tree_activate, |a, p: SharedString, i: i32| a.tree_activate(&p, i as usize));
-        on!(on_tree_context, |a, p: SharedString, i: i32| a.tree_context(&p, i as usize));
-        on!(on_tree_action, |a, act: SharedString| a.tree_action(&act));
-        on!(on_tree_add_to_playlist, |a, pi: i32| {
+        on!(app, ui, on_tree_click, |a, p: SharedString, i: i32, c: bool, s: bool| a.tree_click(&p, i as usize, c, s));
+        on!(app, ui, on_tree_toggle, |a, p: SharedString, i: i32| a.tree_toggle(&p, i as usize));
+        on!(app, ui, on_tree_activate, |a, p: SharedString, i: i32| a.tree_activate(&p, i as usize));
+        on!(app, ui, on_tree_context, |a, p: SharedString, i: i32| a.tree_context(&p, i as usize));
+        on!(app, ui, on_tree_action, |a, act: SharedString| a.tree_action(&act));
+        on!(app, ui, on_tree_add_to_playlist, |a, pi: i32| {
             if let Some((id, name)) = a.static_playlists.get(pi as usize).cloned() {
                 let ids = a.tree_selection_ids(&a.ctx_pane.clone());
                 a.add_ids_to_playlist(id, &ids, &name);
             }
         });
-        on!(on_pl_button, |a, b: SharedString| match b.as_str() {
-            "new" => {
+        on!(app, ui, on_pl_button, |a, b: SharedString| match b.as_str() {
+            keys::playlist_button::NEW => {
                 a.pending_new_playlist.clear();
                 a.prompt("new-playlist", "New playlist", "");
             }
-            "auto" => a.open_auto(-1),
-            "import" => a.import_playlist(),
+            keys::playlist_button::AUTO => a.open_auto(-1),
+            keys::playlist_button::IMPORT => a.import_playlist(),
             _ => {}
         });
+    }
 
-        // Main panel
-        on!(on_main_tab_selected, |a, i: i32| a.select_main_tab(i as usize));
-        on!(on_main_tab_closed, |a, i: i32| a.close_main_tab(i as usize));
-        on!(on_row_select, |a, i: i32, c: bool, s: bool| a.select(i as usize, c, s));
-        on!(on_row_activate, |a, i: i32| a.row_activate(i as usize));
-        on!(on_row_action, |a, act: SharedString, i: i32| a.row_action(&act, i as usize));
-        on!(on_row_rate, |a, i: i32, r: i32| a.rate_rows(i as usize, r as u8));
-        on!(on_row_love, |a, i: i32| a.love_row(i as usize));
-        on!(on_row_add_to_playlist, |a, i: i32, p: i32| {
+    /// The tabs and track list in the centre.
+    fn wire_main_panel(app: &Rc<RefCell<App>>) {
+        let ui = app.borrow().ui.clone_strong();
+        on!(app, ui, on_main_tab_selected, |a, i: i32| a.select_main_tab(i as usize));
+        on!(app, ui, on_main_tab_closed, |a, i: i32| a.close_main_tab(i as usize));
+        on!(app, ui, on_row_select, |a, i: i32, c: bool, s: bool| a.select(i as usize, c, s));
+        on!(app, ui, on_row_activate, |a, i: i32| a.row_activate(i as usize));
+        on!(app, ui, on_row_action, |a, act: SharedString, i: i32| a.row_action(&act, i as usize));
+        on!(app, ui, on_row_rate, |a, i: i32, r: i32| a.rate_rows(i as usize, r as u8));
+        on!(app, ui, on_row_love, |a, i: i32| a.love_row(i as usize));
+        on!(app, ui, on_row_add_to_playlist, |a, i: i32, p: i32| {
             if let Some((id, name)) = a.static_playlists.get(p as usize).cloned() {
                 let ids = a.selected_ids(i as usize);
                 a.add_ids_to_playlist(id, &ids, &name);
             }
         });
-        on!(on_delete_selected, |a| {
+        on!(app, ui, on_delete_selected, |a| {
             if let Some(&i) = a.selection.iter().min() {
                 a.row_action("remove", i);
             }
         });
-        on!(on_view_action, |a, act: SharedString| a.view_action(&act));
-        on!(on_sort_by, |a, k: SharedString| a.sort_view(&k));
+        on!(app, ui, on_view_action, |a, act: SharedString| a.view_action(&act));
+        on!(app, ui, on_sort_by, |a, k: SharedString| a.sort_view(&k));
+    }
 
-        // Now playing
-        on!(on_now_rate, |a, r: i32| {
+    /// The now-playing panel: rating, love, artwork and lyrics.
+    fn wire_now_playing(app: &Rc<RefCell<App>>) {
+        let ui = app.borrow().ui.clone_strong();
+        on!(app, ui, on_now_rate, |a, r: i32| {
             if let Some(id) = a.now.as_ref().map(|t| t.id) {
-                let _ = a.lib.set_rating(id, r as u8);
+                a.lib_write(copy::SAVING_RATING, |lib| lib.set_rating(id, r as u8));
                 a.after_stats_change(id);
             }
         });
-        on!(on_now_love, |a| {
+        on!(app, ui, on_now_love, |a| {
             if let Some(t) = a.now.clone() {
-                let _ = a.lib.set_loved(t.id, !t.loved);
+                a.lib_write(copy::SAVING_LOVED, |lib| lib.set_loved(t.id, !t.loved));
                 a.after_stats_change(t.id);
             }
         });
-        on!(on_now_action, |a, act: SharedString| match act.as_str() {
-            "fetch-art" => {
+        on!(app, ui, on_now_action, |a, act: SharedString| match act.as_str() {
+            keys::now_playing::FETCH_ART => {
                 if let Some(t) = a.now.clone() {
                     a.fetch_art(t, true);
                 }
             }
-            "fetch-lyrics" => {
+            keys::now_playing::FETCH_LYRICS => {
                 if let Some(t) = a.now.clone() {
                     a.fetch_lyrics(t, true);
                 }
             }
             _ => {}
         });
+    }
 
-        // Layout & visuals
-        on!(on_layout_preset_chosen, |a, p: SharedString| {
+    /// Layouts, visualisers, themes, the sound page, tags, rooms and output buttons.
+    fn wire_layout_and_appearance(app: &Rc<RefCell<App>>) {
+        let ui = app.borrow().ui.clone_strong();
+        on!(app, ui, on_layout_preset_chosen, |a, p: SharedString| {
             let was_detached = a.settings.layout.visuals_detached;
             a.settings.layout = match a.settings.custom_layouts.iter().find(|l| l.preset == p.as_str()) {
                 // A saved layout comes back exactly as it was saved.
@@ -539,122 +701,129 @@ impl App {
             a.apply_layout_to_ui();
             a.settings.save();
         });
-        on!(on_layout_action, |a, act: SharedString, name: SharedString| a.layout_action(&act, &name));
-        on!(on_layout_changed, |a| a.read_layout_from_ui());
+        on!(app, ui, on_layout_action, |a, act: SharedString, name: SharedString| a.layout_action(&act, &name));
+        on!(app, ui, on_layout_changed, |a| a.read_layout_from_ui());
         // Click a synced lyric line to jump to it.
-        on!(on_lyric_seek, |a, ms: i32| {
+        on!(app, ui, on_lyric_seek, |a, ms: i32| {
             if a.now.is_some() {
                 a.seek_ms(ms.max(0) as u64);
             }
         });
-        on!(on_toggle_visual, |a, k: SharedString| {
+        on!(app, ui, on_toggle_visual, |a, k: SharedString| {
             let l = &mut a.settings.layout;
             match k.as_str() {
-                "spectrum" => l.show_spectrum = !l.show_spectrum,
-                "spectrogram" => l.show_spectrogram = !l.show_spectrogram,
-                "scope" => l.show_scope = !l.show_scope,
-                "radial" => l.show_radial = !l.show_radial,
-                "needles" => l.show_needles = !l.show_needles,
+                keys::visual::SPECTRUM => l.show_spectrum = !l.show_spectrum,
+                keys::visual::SPECTROGRAM => l.show_spectrogram = !l.show_spectrogram,
+                keys::visual::SCOPE => l.show_scope = !l.show_scope,
+                keys::visual::RADIAL => l.show_radial = !l.show_radial,
+                keys::visual::NEEDLES => l.show_needles = !l.show_needles,
                 _ => l.show_meters = !l.show_meters,
             }
             a.apply_layout_to_ui();
         });
-        on!(on_detach_visuals, |a| a.set_detached(true));
-        on!(on_theme_chosen, |a, i: i32| a.theme_chosen(i));
-        on!(on_accent_chosen, |a, i: i32| a.accent_chosen(i));
-        on!(on_palette_chosen, |a, i: i32| a.palette_chosen(i));
-        on!(on_colour_set, |a, i: i32, v: SharedString| a.colour_set(i, &v));
-        on!(on_colour_nudge, |a, i: i32, step: f32| a.colour_nudge(i, step));
-        on!(on_colour_reset, |a, i: i32| a.colour_reset(i));
-        on!(on_colours_reset_all, |a| a.colours_reset_all());
-        on!(on_theme_action, |a, act: SharedString| a.theme_action(&act));
-        on!(on_dsp_set, |a, k: SharedString, i: i32, v: f32| a.dsp_set(&k, i, v));
-        on!(on_dsp_scan_plugins, |a| a.dsp_scan_plugins());
-        on!(on_dsp_filter, |a, f: SharedString| a.dsp_filter(&f));
-        on!(on_tags_edited, |a, i: i32, t: SharedString| a.tags_edited(i, &t));
-        on!(on_tags_action, |a, act: SharedString| a.tags_action(&act));
-        on!(on_open_rooms, |a| a.open_rooms());
-        on!(on_room_toggle, |a, i: i32| a.room_toggle(i));
-        on!(on_room_volume, |a, i: i32, v: f32| a.room_volume(i, v));
-        on!(on_wave_resized, |a, w: f32, h: f32| {
+        on!(app, ui, on_detach_visuals, |a| a.set_detached(true));
+        on!(app, ui, on_theme_chosen, |a, i: i32| a.theme_chosen(i));
+        on!(app, ui, on_accent_chosen, |a, i: i32| a.accent_chosen(i));
+        on!(app, ui, on_palette_chosen, |a, i: i32| a.palette_chosen(i));
+        on!(app, ui, on_colour_set, |a, i: i32, v: SharedString| a.colour_set(i, &v));
+        on!(app, ui, on_colour_nudge, |a, i: i32, step: f32| a.colour_nudge(i, step));
+        on!(app, ui, on_colour_reset, |a, i: i32| a.colour_reset(i));
+        on!(app, ui, on_colours_reset_all, |a| a.colours_reset_all());
+        on!(app, ui, on_theme_action, |a, act: SharedString| a.theme_action(&act));
+        on!(app, ui, on_dsp_set, |a, k: SharedString, i: i32, v: f32| a.dsp_set(&k, i, v));
+        on!(app, ui, on_dsp_scan_plugins, |a| a.dsp_scan_plugins());
+        on!(app, ui, on_dsp_filter, |a, f: SharedString| a.dsp_filter(&f));
+        on!(app, ui, on_tags_edited, |a, i: i32, t: SharedString| a.tags_edited(i, &t));
+        on!(app, ui, on_tags_action, |a, act: SharedString| a.tags_action(&act));
+        on!(app, ui, on_open_rooms, |a| a.open_rooms());
+        on!(app, ui, on_room_toggle, |a, i: i32| a.room_toggle(i));
+        on!(app, ui, on_room_volume, |a, i: i32, v: f32| a.room_volume(i, v));
+        on!(app, ui, on_wave_resized, |a, w: f32, h: f32| {
             // Re-draw once the size has really changed (not on every pixel of a drag).
             if (w - a.wave_size.0).abs() >= 1.0 || (h - a.wave_size.1).abs() >= 1.0 {
                 a.wave_size = (w, h);
                 a.render_waveform();
             }
         });
-        on!(on_quick_output, |a, i: i32| a.quick_output(i));
-        on!(on_quick_choice_changed, |a, slot: i32, i: i32| a.quick_choice_changed(slot, i));
-        on!(on_refresh_quick_choices, |a| a.build_quick_choices());
-        on!(on_dock_visuals_internal, |a| a.dock_visuals());
-        on!(on_reset_clip, |a| a.analyser.clipped = [false; 2]);
+        on!(app, ui, on_quick_output, |a, i: i32| a.quick_output(i));
+        on!(app, ui, on_quick_choice_changed, |a, slot: i32, i: i32| a.quick_choice_changed(slot, i));
+        on!(app, ui, on_refresh_quick_choices, |a| a.build_quick_choices());
+        on!(app, ui, on_dock_visuals_internal, |a| a.dock_visuals());
+        on!(app, ui, on_reset_clip, |a| a.analyser.clipped = [false; 2]);
         // Stored outside the app state: Slint can report the size while the
         // app is mid-update (e.g. as the visuals window opens), and borrowing
         // the app again there would panic.
         ui.on_radial_size(|s| set_radial_px(false, s));
+    }
 
-        // Settings
-        on!(on_open_settings, |a, tab: i32| a.open_settings(tab));
-        on!(on_net_action, |a, act: SharedString, root: SharedString| a.net_action(&act, &root));
-        on!(on_net_label, |a, root: SharedString, label: SharedString| a.net_label(&root, &label));
-        on!(on_net_add_address, |a, addr: SharedString| a.net_add_address(&addr));
-        on!(on_share_connect, |a| a.share_connect());
-        on!(on_badges_changed, |a| a.badges_changed());
-        on!(on_jump_letter, |a, l: SharedString| a.jump_to_artist(&l, false));
+    /// The Settings window and library folders.
+    fn wire_settings(app: &Rc<RefCell<App>>) {
+        let ui = app.borrow().ui.clone_strong();
+        on!(app, ui, on_open_settings, |a, tab: i32| a.open_settings(tab));
+        on!(app, ui, on_net_action, |a, act: SharedString, root: SharedString| a.net_action(&act, &root));
+        on!(app, ui, on_net_label, |a, root: SharedString, label: SharedString| a.net_label(&root, &label));
+        on!(app, ui, on_net_add_address, |a, addr: SharedString| a.net_add_address(&addr));
+        on!(app, ui, on_share_connect, |a| a.share_connect());
+        on!(app, ui, on_badges_changed, |a| a.badges_changed());
+        on!(app, ui, on_jump_letter, |a, l: SharedString| a.jump_to_artist(&l, false));
         {
             // Returns whether the key was used, so other shortcuts still work.
             let app = app.clone();
             ui.on_type_jump(move |t| app.try_borrow_mut().map(|mut a| a.type_jump(&t)).unwrap_or(false));
         }
-        on!(on_apply_settings, |a| a.apply_settings());
-        on!(on_add_root, |a| {
-            if let Some(dir) = rfd::FileDialog::new().set_title("Add music folder").pick_folder() {
+        on!(app, ui, on_apply_settings, |a| a.apply_settings());
+        on!(app, ui, on_add_root, |a| {
+            if let Some(dir) = rfd::FileDialog::new().set_title(copy::DIALOG_ADD_FOLDER).pick_folder() {
                 if !a.settings.library_roots.contains(&dir) {
                     a.settings.library_roots.push(dir);
                 }
                 a.push_roots();
             }
         });
-        on!(on_remove_root, |a, i: i32| {
+        on!(app, ui, on_remove_root, |a, i: i32| {
             if (i as usize) < a.settings.library_roots.len() {
                 a.settings.library_roots.remove(i as usize);
                 a.push_roots();
             }
         });
-        on!(on_rescan, |a| {
+        on!(app, ui, on_rescan, |a| {
             a.settings.save();
             a.rescan();
         });
-        on!(on_route_chosen, |a, i: i32| a.route_chosen(i as usize, None));
-        on!(on_refresh_devices, |a| {
+        on!(app, ui, on_route_chosen, |a, i: i32| a.route_chosen(i as usize, None));
+        on!(app, ui, on_refresh_devices, |a| {
             let i = a.ui.get_route_index().max(0) as usize;
             let keep = a.route_devices.get(a.ui.get_out_device_index().max(0) as usize).map(|d| d.id.clone());
             a.route_chosen(i, keep);
         });
-        on!(on_discover_renderers, |a| a.discover());
-        on!(on_add_player, |a, s: SharedString| a.add_player(&s));
+        on!(app, ui, on_discover_renderers, |a| a.discover());
+        on!(app, ui, on_add_player, |a, s: SharedString| a.add_player(&s));
+    }
 
-        // Dialogs
-        on!(on_open_auto, |a, id: i32| a.open_auto(id as i64));
-        on!(on_save_auto, |a| a.save_auto());
+    /// The auto-playlist editor, prompts and ReplayGain.
+    fn wire_dialogs(app: &Rc<RefCell<App>>) {
+        let ui = app.borrow().ui.clone_strong();
+        on!(app, ui, on_open_auto, |a, id: i32| a.open_auto(id as i64));
+        on!(app, ui, on_save_auto, |a| a.save_auto());
         {
             let app = app.clone();
             ui.on_auto_preview(move |q| {
                 app.try_borrow().ok().and_then(|a| a.lib.search(&q, "", None).ok()).map(|v| v.len() as i32).unwrap_or(0)
             });
         }
-        on!(on_prompt_accepted, |a, kind: SharedString, text: SharedString| a.prompt_accepted(&kind, &text));
-        on!(on_calc_replaygain, |a, k: SharedString| {
-            let ids: Vec<TrackId> = a.rows.iter().map(|t| t.id).collect();
-            a.calc_replaygain(ids, k.as_str() == "album");
-        });
+        on!(app, ui, on_prompt_accepted, |a, kind: SharedString, text: SharedString| a.prompt_accepted(&kind, &text));
+    }
 
+    /// Closing the main window quits, after saving state.
+    fn wire_window(app: &Rc<RefCell<App>>) {
+        let ui = app.borrow().ui.clone_strong();
         let app2 = app.clone();
         ui.window().on_close_requested(move || {
             if let Ok(mut a) = app2.try_borrow_mut() {
                 a.shutdown();
             }
-            let _ = slint::quit_event_loop();
+            // Fails only if the loop has already stopped, which is the goal.
+            crate::util::log_failure("quit", slint::quit_event_loop());
             slint::CloseRequestResponse::HideWindow
         });
     }
@@ -662,7 +831,7 @@ impl App {
     fn start_timer(app: &Rc<RefCell<App>>) {
         let timer = slint::Timer::default();
         let app2 = app.clone();
-        let fps = app.borrow().settings.visuals.fps.clamp(10, 60);
+        let fps = app.borrow().settings.visuals.fps.clamp(MIN_FPS, MAX_FPS);
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(1000 / fps as u64), move || {
             if let Ok(mut a) = app2.try_borrow_mut() {
                 a.tick();
@@ -674,120 +843,180 @@ impl App {
     // ------------------------------------------------------------------
     // Periodic work
 
+    /// Called every frame by the UI timer.
     fn tick(&mut self) {
         self.tick_type_jump();
         self.tick_mpris();
-        if self.dsp_dirty && self.last_tick.elapsed() < Duration::from_secs(1) && self.dsp_save_at.elapsed() > Duration::from_secs(2) {
+        self.save_dsp_if_settled();
+        let dt = self.last_tick.elapsed().as_secs_f32().min(MAX_FRAME_STEP_SECS);
+        self.last_tick = Instant::now();
+        self.rescan_if_due();
+        self.drain_messages();
+        let now = self.playback_snapshot();
+        self.push_progress(&now);
+        self.follow_lyrics(now.pos_ms);
+        let visuals_visible = self.visuals_visible();
+        self.poll_remote_if_due(now.playing, visuals_visible);
+        if visuals_visible {
+            self.tick_visuals(&now, dt);
+        } else {
+            self.drain_visual_tap();
+            self.mirror = None;
+        }
+        self.expire_toast();
+    }
+
+    /// Sound page changes are saved once the sliders have been still for a
+    /// moment, rather than on every step of a drag.
+    fn save_dsp_if_settled(&mut self) {
+        if self.dsp_dirty
+            && self.last_tick.elapsed() < Duration::from_secs(DSP_SAVE_ACTIVE_SECS)
+            && self.dsp_save_at.elapsed() > Duration::from_secs(DSP_SAVE_SETTLE_SECS)
+        {
             self.dsp_dirty = false;
             self.dsp_save_at = Instant::now();
             self.settings.save();
         }
-        let dt = self.last_tick.elapsed().as_secs_f32().min(0.2);
-        self.last_tick = Instant::now();
+    }
+
+    fn rescan_if_due(&mut self) {
         let every = self.settings.rescan_minutes;
-        if every > 0 && self.last_scan.elapsed() > Duration::from_secs(every as u64 * 60) {
+        if every > 0 && self.last_scan.elapsed() > Duration::from_secs(u64::from(every) * crate::util::SECS_PER_MIN) {
             self.rescan_quietly();
         }
+    }
 
+    /// Handle everything the engine and worker threads have sent since the last frame.
+    fn drain_messages(&mut self) {
         while let Ok(ev) = self.engine.events.try_recv() {
             self.on_engine_event(ev);
         }
         while let Ok(m) = self.bg_rx.try_recv() {
             self.on_bg(m);
         }
+    }
 
-        let sh = self.engine.shared.clone();
-        let remote = self.remote_tx.is_some();
-        let remote_pos = self.remote_clock.estimate(Instant::now()).unwrap_or(self.remote_state.position_ms);
-        let (pos, dur) = if remote {
-            (
-                remote_pos,
-                if self.remote_state.duration_ms > 0 {
-                    self.remote_state.duration_ms
-                } else {
-                    self.now.as_ref().map(|t| t.duration_ms).unwrap_or(0)
-                },
-            )
+    /// Where playback is, from the engine or the network player.
+    fn playback_snapshot(&self) -> PlaybackSnapshot {
+        let sh = &self.engine.shared;
+        if self.remote_tx.is_some() {
+            let state = self.remote_state.state;
+            let dur_ms = if self.remote_state.duration_ms > 0 {
+                self.remote_state.duration_ms
+            } else {
+                self.now.as_ref().map(|t| t.duration_ms).unwrap_or(0)
+            };
+            PlaybackSnapshot {
+                remote: true,
+                // Between polls, the clock estimates where the player has got to.
+                pos_ms: self.remote_clock.estimate(Instant::now()).unwrap_or(self.remote_state.position_ms),
+                dur_ms,
+                playing: state.is_playing(),
+                paused: state == TransportState::Paused,
+            }
         } else {
-            (sh.position_ms.load(Ordering::Relaxed), sh.duration_ms.load(Ordering::Relaxed))
-        };
-        if self.now.is_some() {
-            self.ui.set_position_text(ss(fmt_time(pos)));
-            self.ui.set_duration_text(ss(fmt_time(dur)));
-            self.ui.set_progress(if dur > 0 { (pos as f32 / dur as f32).min(1.0) } else { 0.0 });
+            PlaybackSnapshot {
+                remote: false,
+                pos_ms: sh.position_ms.load(Ordering::Relaxed),
+                dur_ms: sh.duration_ms.load(Ordering::Relaxed),
+                playing: sh.playing.load(Ordering::Relaxed),
+                paused: sh.paused.load(Ordering::Relaxed),
+            }
         }
-        let playing = if remote {
-            self.remote_state.state == "PLAYING" || self.remote_state.state == "TRANSITIONING"
-        } else {
-            sh.playing.load(Ordering::Relaxed)
-        };
-        let paused = if remote { self.remote_state.state == "PAUSED_PLAYBACK" } else { sh.paused.load(Ordering::Relaxed) };
-        self.ui.set_playing(playing || paused);
-        self.ui.set_paused(paused);
+    }
 
+    fn push_progress(&self, now: &PlaybackSnapshot) {
+        if self.now.is_some() {
+            self.ui.set_position_text(ss(crate::util::format_duration_ms(now.pos_ms)));
+            self.ui.set_duration_text(ss(crate::util::format_duration_ms(now.dur_ms)));
+            self.ui.set_progress(if now.dur_ms > 0 { (now.pos_ms as f32 / now.dur_ms as f32).min(1.0) } else { 0.0 });
+        }
+        self.ui.set_playing(now.playing || now.paused);
+        self.ui.set_paused(now.paused);
+    }
+
+    /// Highlight the synced lyric line for the current position.
+    fn follow_lyrics(&mut self, pos_ms: u64) {
         if let Some(l) = &self.lyrics {
-            let li = l.current_line(pos);
-            if li != self.last_lyric {
-                self.last_lyric = li;
+            let line = l.current_line(pos_ms);
+            if line != self.last_lyric {
+                self.last_lyric = line;
                 self.push_lyrics();
             }
         }
+    }
 
-        let vis_visible = self.settings.layout.show_visuals || self.vis_win.as_ref().map(|w| w.window().is_visible()).unwrap_or(false);
-        // Poll quickly while visuals are mirrored, so the clock catches each second ticking over.
-        let poll_every = if remote && vis_visible && playing { 250 } else { 900 };
-        // One poll at a time, so replies never pile up behind a slow command.
-        let stuck = self.remote_poll.elapsed() > Duration::from_secs(5);
-        if remote && (!self.poll_in_flight || stuck) && self.remote_poll.elapsed() > Duration::from_millis(poll_every) {
-            self.remote_poll = Instant::now();
-            // Pick up volume changes made in the Sonos app every few seconds.
-            let with_volume = self.last_volume_poll.elapsed() > Duration::from_secs(3);
-            if with_volume {
-                self.last_volume_poll = Instant::now();
-            }
-            if let Some(tx) = &self.remote_tx {
-                if tx.send(RemoteCmd::Poll(self.remote_gen, with_volume)).is_ok() {
-                    self.poll_in_flight = true;
-                }
+    fn visuals_visible(&self) -> bool {
+        self.settings.layout.show_visuals || self.vis_win.as_ref().is_some_and(|w| w.window().is_visible())
+    }
+
+    /// Ask the network player where it is. Quickly while its visuals are
+    /// mirrored (so the clock catches each second ticking over), slowly
+    /// otherwise, and one request at a time so replies never pile up behind
+    /// a slow command.
+    fn poll_remote_if_due(&mut self, playing: bool, visuals_visible: bool) {
+        if self.remote_tx.is_none() {
+            return;
+        }
+        let poll_every = if visuals_visible && playing { REMOTE_POLL_FAST_MS } else { REMOTE_POLL_SLOW_MS };
+        let stuck = self.remote_poll.elapsed() > Duration::from_secs(REMOTE_POLL_STUCK_SECS);
+        if (self.poll_in_flight && !stuck) || self.remote_poll.elapsed() <= Duration::from_millis(poll_every) {
+            return;
+        }
+        self.remote_poll = Instant::now();
+        // Pick up volume changes made in the player's own app now and then.
+        let with_volume = self.last_volume_poll.elapsed() > Duration::from_secs(REMOTE_VOLUME_POLL_SECS);
+        if with_volume {
+            self.last_volume_poll = Instant::now();
+        }
+        if let Some(tx) = &self.remote_tx {
+            if tx.send(RemoteCmd::Poll(self.remote_gen, with_volume)).is_ok() {
+                self.poll_in_flight = true;
             }
         }
+    }
 
-        // Visuals: feed what the DAC actually played.
+    /// Take everything the engine's visualisation tap holds: the samples the
+    /// DAC actually played since the last frame.
+    fn drain_visual_tap(&self) -> Vec<f32> {
         let mut buf = Vec::new();
-        if let Some(c) = sh.vis.lock().as_mut() {
-            let n = c.slots();
-            if let Ok(chunk) = c.read_chunk(n) {
+        if let Some(c) = self.engine.shared.vis.lock().as_mut() {
+            if let Ok(chunk) = c.read_chunk(c.slots()) {
                 let (a, b) = chunk.as_slices();
                 buf.extend_from_slice(a);
                 buf.extend_from_slice(b);
                 chunk.commit_all();
             }
         }
-        if !vis_visible {
-            self.mirror = None;
-            return;
-        }
-        if remote {
+        buf
+    }
+
+    /// Feed the analyser and redraw the meters and visualisers. Locally that
+    /// is what the DAC played; for a network player, a local decode of the
+    /// same track kept in step with it (the "mirror").
+    fn tick_visuals(&mut self, now: &PlaybackSnapshot, dt: f32) {
+        let mut buf = self.drain_visual_tap();
+        if now.remote {
             buf.clear();
-            self.update_mirror(remote_pos, &mut buf);
+            self.update_mirror(now.pos_ms, &mut buf);
         } else {
             self.mirror = None;
             self.push_visual_source("", false);
         }
-        self.analyser.rate = match (&self.mirror, remote) {
+        self.analyser.rate = match (&self.mirror, now.remote) {
             (Some(m), true) => m.rate(),
-            _ => sh.rate.load(Ordering::Relaxed),
+            _ => self.engine.shared.rate.load(Ordering::Relaxed),
         }
-        .max(8000);
+        .max(MIN_ANALYSER_RATE_HZ);
         self.analyser.feed(&buf);
-        self.analyser.tick(dt, paused || !playing);
+        self.analyser.tick(dt, now.paused || !now.playing);
         self.push_visuals();
+    }
 
-        if let Some(t) = self.toast_until {
-            if Instant::now() > t {
-                self.ui.set_toast(ss(""));
-                self.toast_until = None;
-            }
+    fn expire_toast(&mut self) {
+        if self.toast_until.is_some_and(|t| Instant::now() > t) {
+            self.ui.set_toast(ss(""));
+            self.toast_until = None;
         }
     }
 
@@ -841,10 +1070,10 @@ impl App {
         let m = |c: usize| Meter {
             peak: scale(self.analyser.peak_db[c], PEAK_SCALE),
             hold: scale(self.analyser.peak_hold_db[c], PEAK_SCALE),
-            vu: scale(self.analyser.vu_db[c] + 18.0, VU_SCALE),
-            vu_db: (self.analyser.vu_db[c] + 18.0).max(-60.0),
+            vu: scale(self.analyser.vu_db[c] + VU_REFERENCE_DBFS, VU_SCALE),
+            vu_db: (self.analyser.vu_db[c] + VU_REFERENCE_DBFS).max(VU_READOUT_FLOOR_DB),
             clip: self.analyser.clipped[c],
-            peak_db: ss(if self.analyser.peak_hold_db[c] <= -119.0 {
+            peak_db: ss(if self.analyser.peak_hold_db[c] <= PEAK_READOUT_SILENT_DB {
                 "-\u{221E}".to_string()
             } else {
                 format!("{:+.1}", self.analyser.peak_hold_db[c])
@@ -858,7 +1087,11 @@ impl App {
         } else {
             None
         };
-        let scope = if l.show_scope { Some(rgba_image(480, 160, &self.analyser.render_scope(480, 160))) } else { None };
+        let scope = if l.show_scope {
+            Some(rgba_image(SCOPE_SIZE_PX.0 as u32, SCOPE_SIZE_PX.1 as u32, &self.analyser.render_scope(SCOPE_SIZE_PX.0, SCOPE_SIZE_PX.1)))
+        } else {
+            None
+        };
         let radial = if l.show_radial {
             let peak = crate::themes::rgb(self.theme.get("needle"));
             // Physical pixels at the size shown (capped to keep it cheap).
@@ -867,7 +1100,7 @@ impl App {
                 (true, Some(w)) => w.window().scale_factor(),
                 _ => self.ui.window().scale_factor(),
             };
-            let size = ((radial_px(detached) * scale).round() as usize).clamp(48, 720);
+            let size = ((radial_px(detached) * scale).round() as usize).clamp(RADIAL_MIN_PX, RADIAL_MAX_PX);
             Some(rgba_image(size as u32, size as u32, &self.analyser.render_radial(size, peak)))
         } else {
             None
@@ -926,8 +1159,8 @@ impl App {
             }
             Event::TrackFinished { id, played_ms, completed } => {
                 let dur = self.lib.get(id).map(|t| t.duration_ms).unwrap_or(0);
-                if completed || played_ms >= (dur / 2).min(240_000) {
-                    let _ = self.lib.record_play(id);
+                if completed || played_ms >= (dur / 2).min(PLAYED_AFTER_MAX_MS) {
+                    crate::util::log_failure("record play", self.lib.record_play(id));
                     self.after_stats_change(id);
                 }
             }
@@ -947,62 +1180,12 @@ impl App {
         }
     }
 
+    /// Handle one message from a worker thread.
     fn on_bg(&mut self, m: Bg) {
         match m {
-            Bg::ScanProgress(_, _, _) if self.scan_quiet => {}
-            Bg::ScanProgress(d, t, cur) => {
-                self.ui.set_busy(true);
-                self.ui.set_busy_progress(if t > 0 { d as f32 / t as f32 } else { 0.0 });
-                // Without a total it's a network source reporting in its own words.
-                self.ui.set_status_text(ss(if t == 0 {
-                    cur
-                } else {
-                    format!("Scanning {d}/{t}  {}", cur.rsplit('/').next().unwrap_or(""))
-                }));
-            }
-            Bg::ScanDone(r) => {
-                self.busy = false;
-                self.ui.set_busy(false);
-                self.last_scan = Instant::now();
-                let after = self.lib.count();
-                match r {
-                    Ok(n) if self.scan_quiet => {
-                        if n == 0 && after == self.scan_before {
-                            return;
-                        }
-                        let gone = self.scan_before.saturating_sub(after);
-                        let mut msg = format!("Library updated: {n} new or changed");
-                        if gone > 0 {
-                            msg.push_str(&format!(", {gone} no longer found"));
-                        }
-                        self.status(&msg);
-                    }
-                    Ok(n) => self.status(&format!("Library scan complete: {n} new or updated tracks")),
-                    Err(e) => self.status(&format!("Scan failed: {e}")),
-                }
-                let broken = self.lib.playlists_with_missing();
-                if broken > 0 && self.lib.missing_count() > self.scan_missing_before {
-                    self.toast(&format!(
-                        "{broken} playlist{} now {} songs that can't be found. Open {} and choose Rebuild from library.",
-                        if broken == 1 { "" } else { "s" },
-                        if broken == 1 { "has" } else { "have" },
-                        if broken == 1 { "it" } else { "one" }
-                    ));
-                }
-                self.reload_library_tree();
-                self.refresh_playlist_tree();
-                self.refresh_main();
-                self.refresh_library_text();
-                // "Adding…" / "Connected…" have done their job: the rows say how it went.
-                let ns = self.ui.get_net_status();
-                if ns.starts_with("Adding ") || ns.starts_with("Connected to ") {
-                    self.ui.set_net_status(ss(""));
-                }
-                self.push_net();
-                if std::mem::take(&mut self.sync_again) {
-                    self.start_scan();
-                }
-            }
+            Bg::ScanProgress(..) if self.scan_quiet => {}
+            Bg::ScanProgress(done, total, current) => self.on_scan_progress(done, total, current),
+            Bg::ScanDone(r) => self.on_scan_done(r),
             Bg::Waveform(id, wf) => {
                 self.wave = Some((id, wf));
                 self.render_waveform();
@@ -1012,39 +1195,15 @@ impl App {
             Bg::ServerProbed(r) => self.on_server_probed(r),
             Bg::ShareChecked(r) => self.on_share_checked(r),
             Bg::SourceStatus(root, r, loc) => self.on_source_status(root, r, loc),
-            Bg::Art(id, img) => {
-                if self.now.as_ref().map(|t| t.id) == Some(id) {
-                    self.publish_mpris_art(id, img.clone());
-                    match img {
-                        Some((w, h, px)) => {
-                            self.ui.set_art(rgba_image(w, h, &px));
-                            self.ui.set_has_art(true);
-                        }
-                        None => self.ui.set_has_art(false),
-                    }
-                }
-            }
-            Bg::Lyrics(id, l) => {
-                if self.now.as_ref().map(|t| t.id) == Some(id) {
-                    self.lyrics = l;
-                    self.last_lyric = None;
-                    self.push_lyrics();
-                }
-            }
+            Bg::Art(id, img) => self.on_art(id, img),
+            Bg::Lyrics(id, l) => self.on_lyrics(id, l),
             Bg::Renderers(r) => self.on_renderers(r),
             Bg::PlayerAdded(addr, r) => self.on_player_added(addr, r),
             Bg::PlaylistIcon(id, sig, px) => self.on_playlist_icon(id, sig, px),
             Bg::TagsSaved(u, e) => self.on_tags_saved(u, e),
             Bg::SonosRooms(r) => self.on_sonos_rooms(r),
             Bg::Toast(m) => self.toast(&m),
-            Bg::Remote(gen, r) => {
-                if gen != u64::MAX {
-                    self.poll_in_flight = false;
-                }
-                if gen == self.remote_gen || gen == u64::MAX {
-                    self.on_remote_status(r);
-                }
-            }
+            Bg::Remote(gen, r) => self.on_remote_reply(gen, r),
             Bg::Progress(text, p) => {
                 self.ui.set_busy(true);
                 self.ui.set_busy_progress(p);
@@ -1056,6 +1215,83 @@ impl App {
                 self.toast(&text);
                 self.refresh_main();
             }
+        }
+    }
+
+    fn on_scan_progress(&mut self, done: usize, total: usize, current: String) {
+        self.ui.set_busy(true);
+        self.ui.set_busy_progress(if total > 0 { done as f32 / total as f32 } else { 0.0 });
+        // Without a total it's a network source reporting in its own words.
+        self.ui.set_status_text(ss(if total == 0 { current } else { copy::scanning(done, total, &current) }));
+    }
+
+    fn on_scan_done(&mut self, r: Result<usize, String>) {
+        self.busy = false;
+        self.ui.set_busy(false);
+        self.last_scan = Instant::now();
+        let after = self.lib.count();
+        match r {
+            Ok(n) if self.scan_quiet => {
+                // A quiet rescan that found nothing new says nothing.
+                if n == 0 && after == self.scan_before {
+                    return;
+                }
+                self.status(&copy::library_updated(n, self.scan_before.saturating_sub(after)));
+            }
+            Ok(n) => self.status(&copy::scan_complete(n)),
+            Err(e) => self.status(&copy::scan_failed(e)),
+        }
+        let broken = self.lib.playlists_with_missing();
+        if broken > 0 && self.lib.missing_count() > self.scan_missing_before {
+            self.toast(&copy::playlists_now_broken(broken));
+        }
+        self.reload_library_tree();
+        self.refresh_playlist_tree();
+        self.refresh_main();
+        self.refresh_library_text();
+        // "Adding…" and "Connected…" have done their job: the rows say how it went.
+        if copy::is_transient_net_status(&self.ui.get_net_status()) {
+            self.ui.set_net_status(ss(""));
+        }
+        self.push_net();
+        if std::mem::take(&mut self.sync_again) {
+            self.start_scan();
+        }
+    }
+
+    /// Cover art arrived; ignored if the track has changed since it was asked for.
+    fn on_art(&mut self, id: TrackId, img: Option<(u32, u32, Vec<u8>)>) {
+        if self.now.as_ref().map(|t| t.id) != Some(id) {
+            return;
+        }
+        self.publish_mpris_art(id, img.clone());
+        match img {
+            Some((w, h, px)) => {
+                self.ui.set_art(rgba_image(w, h, &px));
+                self.ui.set_has_art(true);
+            }
+            None => self.ui.set_has_art(false),
+        }
+    }
+
+    fn on_lyrics(&mut self, id: TrackId, lyrics: Option<Lyrics>) {
+        if self.now.as_ref().map(|t| t.id) == Some(id) {
+            self.lyrics = lyrics;
+            self.last_lyric = None;
+            self.push_lyrics();
+        }
+    }
+
+    /// A reply from the network player's worker. Poll replies carry the
+    /// generation they were asked in, and stale ones (from before a track
+    /// change or reconnect) are dropped; errors the worker reports by
+    /// itself are always shown.
+    fn on_remote_reply(&mut self, gen: u64, r: Result<RemoteStatus, String>) {
+        if gen != REMOTE_GEN_UNSOLICITED {
+            self.poll_in_flight = false;
+        }
+        if gen == self.remote_gen || gen == REMOTE_GEN_UNSOLICITED {
+            self.on_remote_status(r);
         }
     }
 
@@ -1074,8 +1310,8 @@ impl App {
 
     pub(super) fn stop(&mut self) {
         if let Some(tx) = &self.remote_tx {
-            let _ = tx.send(RemoteCmd::Stop);
-            self.remote_state.state = "STOPPED".into();
+            crate::util::send_or_drop(tx, RemoteCmd::Stop);
+            self.remote_state.state = TransportState::Stopped;
             self.remote_started = None;
         } else {
             self.engine.send(Cmd::Stop);
@@ -1093,7 +1329,7 @@ impl App {
     fn prev(&mut self) {
         let pos =
             if self.remote_tx.is_some() { self.remote_state.position_ms } else { self.engine.shared.position_ms.load(Ordering::Relaxed) };
-        if pos > 3000 {
+        if pos > RESTART_INSTEAD_OF_PREVIOUS_MS {
             self.seek_ms(0);
             return;
         }
@@ -1112,11 +1348,11 @@ impl App {
 
     fn seek_ms(&mut self, ms: u64) {
         if let Some(tx) = &self.remote_tx {
-            let _ = tx.send(RemoteCmd::Seek(ms));
+            crate::util::send_or_drop(tx, RemoteCmd::Seek(ms));
             self.remote_bump();
             self.remote_sought = Some(Instant::now());
             self.remote_state.position_ms = ms;
-            let playing = self.remote_state.state == "PLAYING";
+            let playing = self.remote_state.state == TransportState::Playing;
             self.remote_clock.report(ms, playing, Instant::now());
         } else {
             self.engine.send(Cmd::Seek(ms));
@@ -1132,7 +1368,7 @@ impl App {
             self.settings.local_volume = v;
         }
         if let Some(tx) = &self.remote_tx {
-            let _ = tx.send(RemoteCmd::Volume(v));
+            crate::util::send_or_drop(tx, RemoteCmd::Volume(v));
         } else {
             // Perceptual curve: slider position cubed.
             self.engine.send(Cmd::SetVolume(v * v * v));
@@ -1170,7 +1406,7 @@ impl App {
                     ReplayGainMode::Off => {}
                     _ => {
                         let g = replaygain::playback_gain(&t, &self.settings.replaygain, self.album_context(&t));
-                        s.push_str(&format!(" \u{2022} RG {:+.1} dB", 20.0 * g.log10()));
+                        s.push_str(&format!(" \u{2022} RG {:+.1} dB", crate::audio::gain_to_db(f64::from(g))));
                     }
                 }
             }
@@ -1199,7 +1435,7 @@ impl App {
         let tr = t.clone();
         std::thread::spawn(move || {
             if let Ok(wf) = waveform::load_or_compute(&tr) {
-                let _ = tx.send(Bg::Waveform(tr.id, wf));
+                crate::util::send_or_drop(&tx, Bg::Waveform(tr.id, wf));
             }
         });
         self.fetch_art(t.clone(), false);
@@ -1218,7 +1454,7 @@ impl App {
                     Err(e) => {
                         log::info!("artwork: {e:#}");
                         if force_online {
-                            let _ = tx.send(Bg::Done(format!("No artwork found online: {e}")));
+                            crate::util::send_or_drop(&tx, Bg::Done(copy::no_artwork_online(e)));
                         }
                     }
                 }
@@ -1226,8 +1462,8 @@ impl App {
                     bytes = artwork::local(&t);
                 }
             }
-            let img = bytes.and_then(|b| artwork::decode_rgba(&b, 900));
-            let _ = tx.send(Bg::Art(t.id, img));
+            let img = bytes.and_then(|b| artwork::decode_rgba(&b, NOW_PLAYING_ART_PX));
+            crate::util::send_or_drop(&tx, Bg::Art(t.id, img));
         });
     }
 
@@ -1241,12 +1477,12 @@ impl App {
                     Ok(x) => l = Some(x),
                     Err(e) => {
                         if force_online {
-                            let _ = tx.send(Bg::Done(format!("Lyrics: {e}")));
+                            crate::util::send_or_drop(&tx, Bg::Done(copy::lyrics_error(e)));
                         }
                     }
                 }
             }
-            let _ = tx.send(Bg::Lyrics(t.id, l));
+            crate::util::send_or_drop(&tx, Bg::Lyrics(t.id, l));
         });
     }
 
@@ -1269,7 +1505,7 @@ impl App {
                             active: Some(i) == cur,
                             ms: (*ms).min(i32::MAX as u64) as i32,
                             timed: true,
-                            time: ss(&format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)),
+                            time: ss(crate::util::format_duration_ms(*ms)),
                         })
                         .collect()
                 };
@@ -1298,7 +1534,7 @@ impl App {
             return;
         }
         if kind == "save-layout" && Layout::is_builtin(name) {
-            self.toast(&format!("\u{201C}{name}\u{201D} is a built-in layout. Please choose another name."));
+            self.toast(&copy::built_in_layout(name));
             return;
         }
         if kind == "save-theme" {
@@ -1313,18 +1549,18 @@ impl App {
                 Ok(id) => {
                     let ids = std::mem::take(&mut self.pending_new_playlist);
                     if !ids.is_empty() {
-                        let _ = self.lib.append_to_playlist(id, &ids);
+                        self.lib_write(copy::SAVING_PLAYLIST, |lib| lib.append_to_playlist(id, &ids));
                     }
                     self.refresh_playlist_tree();
                     self.open_playlist_tab(id);
-                    self.toast(&format!("Created \u{201C}{name}\u{201D} with {} tracks", ids.len()));
+                    self.toast(&copy::playlist_created(name, ids.len()));
                 }
-                Err(e) => self.toast(&format!("Could not create playlist: {e}")),
+                Err(e) => self.toast(&copy::could_not_create_playlist(e)),
             }
         } else if kind == "save-layout" {
             self.save_layout(name);
         } else if let Some(id) = kind.strip_prefix("rename:").and_then(|s| s.parse().ok()) {
-            let _ = self.lib.rename_playlist(id, name);
+            self.lib_write(copy::SAVING_PLAYLIST_NAME, |lib| lib.rename_playlist(id, name));
             self.refresh_playlist_tree();
             self.refresh_main();
         }
@@ -1332,10 +1568,10 @@ impl App {
 
     fn add_ids_to_playlist(&mut self, pid: i64, ids: &[TrackId], name: &str) {
         if let Err(e) = self.lib.append_to_playlist(pid, ids) {
-            self.toast(&format!("Could not add: {e}"));
+            self.toast(&copy::could_not_add(e));
             return;
         }
-        self.toast(&format!("Added {} track(s) to \u{201C}{name}\u{201D}", ids.len()));
+        self.toast(&copy::added_to_named_playlist(ids.len(), name));
         if self.main_tab > 0 && self.main_tabs.get(self.main_tab - 1) == Some(&pid) {
             self.refresh_main();
         }
@@ -1371,20 +1607,19 @@ impl App {
         let limit = Some(self.ui.get_auto_limit() as u32).filter(|&l| l > 0);
         let edit = self.ui.get_auto_edit_id();
         let id = if edit >= 0 {
-            let _ = self.lib.update_autoplaylist(edit as i64, &query, &sort, limit);
-            let _ = self.lib.rename_playlist(edit as i64, &name);
+            self.lib_write(copy::SAVING_AUTO_PLAYLIST, |lib| lib.update_autoplaylist(edit as i64, &query, &sort, limit));
+            self.lib_write(copy::SAVING_PLAYLIST_NAME, |lib| lib.rename_playlist(edit as i64, &name));
             edit as i64
         } else {
             match self.lib.create_playlist(&name, &PlaylistKind::Auto { query, sort, limit }) {
                 Ok(id) => id,
                 Err(e) => {
-                    self.toast(&format!("Could not save: {e}"));
+                    self.toast(&copy::could_not_save(e));
                     return;
                 }
             }
         };
         self.ui.set_show_auto(false);
-        let _ = name;
         self.refresh_playlist_tree();
         self.open_playlist_tab(id);
     }
@@ -1399,10 +1634,10 @@ impl App {
         let tracks = self.lib.get_many(ids);
         let safe: String = name.chars().map(|c| if c == '/' { '-' } else { c }).collect();
         let dest = rfd::FileDialog::new()
-            .set_title("Export playlist")
+            .set_title(copy::DIALOG_EXPORT_PLAYLIST)
             .set_file_name(format!("{safe}.m3u8"))
-            .add_filter("M3U8 playlist (UTF-8)", &["m3u8"])
-            .add_filter("M3U playlist", &["m3u"])
+            .add_filter(copy::FILTER_M3U8, &["m3u8"])
+            .add_filter(copy::FILTER_M3U, &["m3u"])
             .save_file()
             .or_else(|| {
                 // No file dialog available (e.g. no desktop portal): use ~/Music/Playlists.
@@ -1412,20 +1647,24 @@ impl App {
             });
         if let Some(dest) = dest {
             match m3u::export(&tracks, &dest, true) {
-                Ok(()) => self.toast(&format!("Exported {} tracks to {}", tracks.len(), dest.display())),
-                Err(e) => self.toast(&format!("Export failed: {e}")),
+                Ok(()) => self.toast(&copy::exported_playlist(tracks.len(), dest.display())),
+                Err(e) => self.toast(&copy::export_failed(e)),
             }
         }
     }
 
     fn import_playlist(&mut self) {
-        let Some(src) = rfd::FileDialog::new().set_title("Import playlist").add_filter("Playlists", &["m3u", "m3u8"]).pick_file() else {
+        let Some(src) = rfd::FileDialog::new()
+            .set_title(copy::DIALOG_IMPORT_PLAYLIST)
+            .add_filter(copy::FILTER_PLAYLISTS, crate::playlist::m3u::PLAYLIST_EXTENSIONS)
+            .pick_file()
+        else {
             return;
         };
         let entries = match m3u::import(&src) {
             Ok(e) => e,
             Err(e) => {
-                self.toast(&format!("Import failed: {e}"));
+                self.toast(&copy::import_failed(e));
                 return;
             }
         };
@@ -1449,16 +1688,11 @@ impl App {
         }
         let name = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Imported".into());
         if let Ok(pid) = self.lib.create_playlist(&name, &PlaylistKind::Static) {
-            let _ = self.lib.append_to_playlist(pid, &ids);
+            self.lib_write(copy::SAVING_PLAYLIST, |lib| lib.append_to_playlist(pid, &ids));
             self.refresh_playlist_tree();
             self.open_playlist_tab(pid);
         }
-        let msg = if missing > 0 {
-            format!("Imported {} tracks ({missing} not found)", ids.len())
-        } else {
-            format!("Imported {} tracks", ids.len())
-        };
-        self.toast(&msg);
+        self.toast(&copy::imported_playlist(ids.len(), missing));
     }
 
     fn calc_replaygain(&mut self, ids: Vec<TrackId>, as_albums: bool) {
@@ -1489,12 +1723,14 @@ impl App {
                     let label = g.first().map(|t| t.album.clone()).unwrap_or_default();
                     let base = done;
                     match replaygain::scan_album(&g, |k| {
-                        let _ =
-                            tx.send(Bg::Progress(format!("ReplayGain: {label} ({}/{total})", base + k), (base + k) as f32 / total as f32));
+                        let _ = tx.send(Bg::Progress(copy::replaygain_progress(&label, base + k, total), (base + k) as f32 / total as f32));
                     }) {
                         Ok((scans, album)) => {
                             for s in &scans {
-                                let _ = lib.set_replaygain(s.id, s.gain.gain_db, s.gain.peak, Some(album.gain_db), Some(album.peak));
+                                crate::util::log_failure(
+                                    "save ReplayGain",
+                                    lib.set_replaygain(s.id, s.gain.gain_db, s.gain.peak, Some(album.gain_db), Some(album.peak)),
+                                );
                                 if write {
                                     if let Some(t) = g.iter().find(|t| t.id == s.id && t.cue_index.is_none()) {
                                         if let Err(e) = replaygain::write_tags(t, s.gain, Some(album)) {
@@ -1509,15 +1745,15 @@ impl App {
                     done += g.len();
                 } else {
                     let t = &g[0];
-                    let _ = tx.send(Bg::Progress(
-                        format!("ReplayGain: {} ({}/{total})", t.display_title(), done + 1),
-                        done as f32 / total as f32,
-                    ));
+                    crate::util::send_or_drop(
+                        &tx,
+                        Bg::Progress(copy::replaygain_progress(&t.display_title(), done + 1, total), done as f32 / total as f32),
+                    );
                     match replaygain::scan_track(t) {
                         Ok(s) => {
-                            let _ = lib.set_replaygain(t.id, s.gain.gain_db, s.gain.peak, None, None);
+                            crate::util::log_failure("save ReplayGain", lib.set_replaygain(t.id, s.gain.gain_db, s.gain.peak, None, None));
                             if write && t.cue_index.is_none() {
-                                let _ = replaygain::write_tags(t, s.gain, None);
+                                crate::util::log_failure("write ReplayGain tags", replaygain::write_tags(t, s.gain, None));
                             }
                         }
                         Err(e) => log::warn!("scan {}: {e:#}", t.path.display()),
@@ -1525,7 +1761,7 @@ impl App {
                     done += 1;
                 }
             }
-            let _ = tx.send(Bg::Done(format!("ReplayGain calculated for {total} track(s)")));
+            crate::util::send_or_drop(&tx, Bg::Done(copy::replaygain_done(total)));
         });
     }
 
@@ -1547,6 +1783,8 @@ impl App {
         self.start_scan();
     }
 
+    /// Scan the library in the background: folders and shares first, then
+    /// each media server. Progress and results come back as `Bg` messages.
     fn start_scan(&mut self) {
         if self.busy {
             return;
@@ -1559,69 +1797,27 @@ impl App {
         let mut roots = self.settings.library_roots.clone();
         let shares: Vec<String> = self.settings.network_sources.iter().filter(|s| s.is_share()).map(|s| s.root.clone()).collect();
         roots.extend(shares.iter().map(PathBuf::from));
-        let servers: Vec<(String, String, String)> = self
-            .settings
-            .network_sources
-            .iter()
-            .filter(|s| !s.is_share())
-            .map(|s| (s.root.clone(), s.location.clone(), s.label.clone()))
-            .collect();
+        let servers: Vec<NetSource> = self.settings.network_sources.iter().filter(|s| !s.is_share()).cloned().collect();
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             let r = Library::open_default().and_then(|mut lib| {
-                // A share that can't be opened is reported (its songs hide until it's back).
-                let mut reachable = Vec::new();
-                for s in &shares {
-                    match crate::vfs::list_dir(std::path::Path::new(s)) {
-                        Ok(_) => reachable.push(s.clone()),
-                        Err(e) => {
-                            let _ = tx.send(Bg::SourceStatus(s.clone(), Err(e.to_string()), None));
-                        }
-                    }
-                }
+                let reachable = reachable_shares(&shares, &tx);
                 let mut last = Instant::now();
                 let mut added = crate::library::scan::scan(&mut lib, &roots, |p| {
-                    if last.elapsed() > Duration::from_millis(120) || p.done == p.total {
+                    if last.elapsed() > Duration::from_millis(SCAN_PROGRESS_INTERVAL_MS) || p.done == p.total {
                         last = Instant::now();
-                        let _ = tx.send(Bg::ScanProgress(p.done, p.total, p.current));
+                        crate::util::send_or_drop(&tx, Bg::ScanProgress(p.done, p.total, p.current));
                     }
                 })?;
                 for s in reachable {
-                    let _ = tx.send(Bg::SourceStatus(s.clone(), Ok(lib.count_in_root(&s) as usize), None));
+                    crate::util::send_or_drop(&tx, Bg::SourceStatus(s.clone(), Ok(lib.count_in_root(&s) as usize), None));
                 }
-                for (root, location, label) in servers {
-                    let _ = tx.send(Bg::ScanProgress(0, 0, format!("Looking for {label}")));
-                    let udn = root.trim_start_matches("dlna://").to_string();
-                    let Some(server) = crate::online::dlna::locate(&udn, &location) else {
-                        crate::online::dlna::mark_offline(&lib, &root);
-                        let _ =
-                            tx.send(Bg::SourceStatus(root, Err("Can't be reached: is it switched on, with DLNA enabled?".into()), None));
-                        continue;
-                    };
-                    let before = lib.count_in_root(&root);
-                    let r = crate::online::dlna::sync(&mut lib, &server, &mut |n| {
-                        if last.elapsed() > Duration::from_millis(200) {
-                            last = Instant::now();
-                            let _ = tx.send(Bg::ScanProgress(n, 0, format!("Reading {label}: {n} songs")));
-                        }
-                    });
-                    match r {
-                        Ok(n) => {
-                            added += lib.count_in_root(&root).saturating_sub(before) as usize;
-                            let _ = tx.send(Bg::SourceStatus(root, Ok(n), Some(server.location.clone())));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Bg::SourceStatus(
-                                root,
-                                Err(format!("Couldn't read its music: {e:#}")),
-                                Some(server.location.clone()),
-                            ));
-                        }
-                    }
+                for server in &servers {
+                    added += sync_media_server(&mut lib, server, &tx);
                 }
                 Ok(added)
             });
-            let _ = tx.send(Bg::ScanDone(r.map_err(|e| format!("{e:#}"))));
+            crate::util::send_or_drop(&tx, Bg::ScanDone(r.map_err(|e| format!("{e:#}"))));
         });
     }
 
@@ -1629,11 +1825,7 @@ impl App {
         let n = self.lib.count();
         let roots = self.settings.library_roots.len();
         let net = self.settings.network_sources.len();
-        let mut text = format!("{n} tracks \u{00B7} {roots} folder{}", if roots == 1 { "" } else { "s" });
-        if net > 0 {
-            text.push_str(&format!(" \u{00B7} {net} network source{}", if net == 1 { "" } else { "s" }));
-        }
-        self.ui.set_library_text(ss(text));
+        self.ui.set_library_text(ss(copy::library_summary(n, roots, net)));
     }
 
     // ------------------------------------------------------------------
@@ -1679,17 +1871,17 @@ impl App {
 
     fn layout_action(&mut self, act: &str, name: &str) {
         match act {
-            "save" => {
+            keys::layout::SAVE => {
                 // Suggest the current layout's name if it's one of the user's own.
                 let cur = &self.settings.layout.preset;
                 let suggestion = if Layout::is_builtin(cur) { "My layout".to_string() } else { cur.clone() };
                 self.prompt("save-layout", "Save the current layout", &suggestion);
             }
-            "delete" => {
+            keys::layout::DELETE => {
                 self.settings.custom_layouts.retain(|l| l.preset != name);
                 self.push_custom_layouts();
                 self.settings.save();
-                self.toast(&format!("Deleted the \u{201C}{name}\u{201D} layout"));
+                self.toast(&copy::layout_deleted(name));
             }
             _ => {}
         }
@@ -1718,11 +1910,7 @@ impl App {
         self.push_custom_layouts();
         self.apply_layout_to_ui();
         self.settings.save();
-        self.toast(&if replaced {
-            format!("Updated the \u{201C}{name}\u{201D} layout")
-        } else {
-            format!("Saved the \u{201C}{name}\u{201D} layout")
-        });
+        self.toast(&copy::layout_saved(&name, replaced));
     }
 
     pub(super) fn read_layout_from_ui(&mut self) {
@@ -1776,7 +1964,7 @@ impl App {
                         crate::themes::apply(&self.ui, self.vis_win.as_ref(), &t);
                     }
                     Err(e) => {
-                        self.toast(&format!("Cannot open visualiser window: {e}"));
+                        self.toast(&copy::cannot_open_visualiser(e));
                         return;
                     }
                 }
@@ -1794,19 +1982,32 @@ impl App {
                 if let Some(t) = &self.now {
                     w.set_now_playing(ss(format!("{} \u{00B7} {}", t.display_artist(), t.display_title())));
                 }
-                let _ = w.show();
+                crate::util::log_failure("showing the visualiser window", w.show());
             }
         } else if let Some(w) = &self.vis_win {
-            let _ = w.hide();
+            crate::util::log_failure("hiding the visualiser window", w.hide());
         }
     }
 
     // ------------------------------------------------------------------
     // Misc
 
+    /// Apply a change to the library and tell the user if it couldn't be
+    /// saved. `what` names the change for the message (a `copy::SAVING_*`).
+    fn lib_write<T>(&mut self, what: &str, f: impl FnOnce(&mut Library) -> anyhow::Result<T>) -> Option<T> {
+        match f(&mut self.lib) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                log::warn!("library write ({what}): {e:#}");
+                self.toast(&copy::could_not_save_change(what, &e));
+                None
+            }
+        }
+    }
+
     fn toast(&mut self, msg: &str) {
         self.ui.set_toast(ss(msg));
-        self.toast_until = Some(Instant::now() + Duration::from_millis(2800));
+        self.toast_until = Some(Instant::now() + Duration::from_millis(TOAST_MS));
     }
 
     fn status(&mut self, msg: &str) {
@@ -1827,29 +2028,28 @@ impl App {
         self.queue.save(&queue_path());
         self.engine.send(Cmd::Quit);
         if let Some(tx) = &self.remote_tx {
-            let _ = tx.send(RemoteCmd::Stop);
+            crate::util::send_or_drop(tx, RemoteCmd::Stop);
         }
         if let Some(w) = &self.vis_win {
-            let _ = w.hide();
+            crate::util::log_failure("hiding the visualiser window", w.hide());
         }
     }
 }
 
-/// One streaming server per process, shared with the remote-control worker.
-struct MediaServerHandle(std::sync::Arc<MediaServer>);
-impl MediaServerHandle {
-    fn new(port: u16) -> MediaServerHandle {
-        MediaServerHandle(shared_server(port))
+/// The streaming server network players fetch music from. One per process,
+/// started the first time a network player is used. If it can't start
+/// (the port is taken, say) the error is returned and the next attempt
+/// tries again.
+fn shared_server(port: u16) -> anyhow::Result<std::sync::Arc<MediaServer>> {
+    use std::sync::{Arc, Mutex};
+    static SERVER: Mutex<Option<Arc<MediaServer>>> = Mutex::new(None);
+    let mut slot = SERVER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(s) = slot.as_ref() {
+        return Ok(s.clone());
     }
-    fn get(&self) -> &MediaServer {
-        &self.0
-    }
-}
-
-fn shared_server(port: u16) -> std::sync::Arc<MediaServer> {
-    use std::sync::OnceLock;
-    static SERVER: OnceLock<std::sync::Arc<MediaServer>> = OnceLock::new();
-    SERVER.get_or_init(|| std::sync::Arc::new(MediaServer::start(port).expect("streaming server"))).clone()
+    let server = Arc::new(MediaServer::start(port)?);
+    *slot = Some(server.clone());
+    Ok(server)
 }
 
 fn sort_tracks(v: &mut [Track], key: &str) {
@@ -1859,8 +2059,8 @@ fn sort_tracks(v: &mut [Track], key: &str) {
     };
     let lc = |s: &str| s.to_lowercase();
     match k {
-        "title" => v.sort_by_key(|t| lc(&t.display_title())),
-        "artist" => v.sort_by(|a, b| {
+        keys::sort_column::TITLE => v.sort_by_key(|t| lc(&t.display_title())),
+        keys::sort_column::ARTIST => v.sort_by(|a, b| {
             (lc(a.display_artist()), a.year, lc(&a.album), a.disc_no, a.track_no).cmp(&(
                 lc(b.display_artist()),
                 b.year,
@@ -1869,10 +2069,10 @@ fn sort_tracks(v: &mut [Track], key: &str) {
                 b.track_no,
             ))
         }),
-        "album" => v.sort_by(|a, b| (lc(&a.album), a.disc_no, a.track_no).cmp(&(lc(&b.album), b.disc_no, b.track_no))),
-        "rating" => v.sort_by_key(|t| t.rating),
-        "duration" => v.sort_by_key(|t| t.duration_ms),
-        "track" => v.sort_by(|a, b| (a.disc_no, a.track_no, a.cue_index).cmp(&(b.disc_no, b.track_no, b.cue_index))),
+        keys::sort_column::ALBUM => v.sort_by_key(|a| (lc(&a.album), a.disc_no, a.track_no)),
+        keys::sort_column::RATING => v.sort_by_key(|t| t.rating),
+        keys::sort_column::DURATION => v.sort_by_key(|t| t.duration_ms),
+        keys::sort_column::TRACK => v.sort_by_key(|a| (a.disc_no, a.track_no, a.cue_index)),
         _ => {}
     }
     if desc {
@@ -1882,13 +2082,13 @@ fn sort_tracks(v: &mut [Track], key: &str) {
 
 thread_local! {
     /// Shown size of the radial tile in logical px: [docked, own window].
-    static RADIAL_PX: std::cell::Cell<[f32; 2]> = const { std::cell::Cell::new([200.0, 300.0]) };
+    static RADIAL_PX: std::cell::Cell<[f32; 2]> = const { std::cell::Cell::new(RADIAL_DEFAULT_PX) };
 }
 
 fn set_radial_px(window: bool, s: f32) {
     RADIAL_PX.with(|c| {
         let mut v = c.get();
-        v[window as usize] = s.max(32.0);
+        v[window as usize] = s.max(RADIAL_MIN_REPORTED_PX);
         c.set(v);
     });
 }

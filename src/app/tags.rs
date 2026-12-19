@@ -4,9 +4,16 @@
 //! The tag editor: change title, artist, album and the rest for one song or
 //! many at once, and set or remove embedded cover art.
 
+use super::copy;
+use super::keys;
 use super::*;
 use crate::library::tags::{self, Cover, FIELDS};
 use crate::TagField;
+
+/// The tag editor's cover preview is decoded at most this size (pixels).
+const COVER_PREVIEW_PX: u32 = 400;
+/// Image types that can be embedded as cover art.
+const COVER_IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png"];
 
 pub(super) struct TagEdit {
     tracks: Vec<Track>,
@@ -15,7 +22,6 @@ pub(super) struct TagEdit {
     current: Vec<String>,
     edited: Vec<bool>,
     cover: CoverChoice,
-    skipped_cue: usize,
 }
 
 enum CoverChoice {
@@ -32,17 +38,13 @@ impl App {
         let remote = files.iter().any(|t| crate::vfs::is_remote(&t.path));
         files.retain(|t| !crate::vfs::is_remote(&t.path) && t.path.exists());
         if remote && files.is_empty() {
-            self.toast("Songs on media servers and network shares can't be edited from here");
+            self.toast(copy::REMOTE_TAGS_READ_ONLY);
             return;
         }
         let mut seen = std::collections::HashSet::new();
         files.retain(|t| seen.insert(t.path.clone()));
         if files.is_empty() {
-            self.toast(if cue.is_empty() {
-                "Those songs can't be found, so their tags can't be edited"
-            } else {
-                "Songs from a CUE sheet are named by the .cue file, so edit that instead"
-            });
+            self.toast(if cue.is_empty() { copy::MISSING_TAGS_READ_ONLY } else { copy::CUE_TAGS_READ_ONLY });
             return;
         }
         let values: Vec<Vec<String>> =
@@ -73,15 +75,8 @@ impl App {
             if cue.is_empty() { note.to_string() } else { format!("{note} {} song(s) from CUE sheets are not included.", cue.len()) };
         self.ui.set_tags_note(ss(note));
         self.ui.set_tags_save_label(ss(if count == 1 { "Save".to_string() } else { format!("Save {count} songs") }));
-        self.tag_edit = Some(TagEdit {
-            tracks: files,
-            current: original.clone(),
-            original,
-            mixed,
-            edited: vec![false; n],
-            cover: CoverChoice::Keep,
-            skipped_cue: cue.len(),
-        });
+        self.tag_edit =
+            Some(TagEdit { tracks: files, current: original.clone(), original, mixed, edited: vec![false; n], cover: CoverChoice::Keep });
         self.push_tag_fields();
         self.push_tag_cover();
         self.ui.set_show_tags(true);
@@ -102,13 +97,15 @@ impl App {
         let ui = &self.ui;
         ui.set_tags_cover_state(ss(match &e.cover {
             CoverChoice::Keep => String::new(),
-            CoverChoice::Remove => "The cover will be removed when you save".to_string(),
-            CoverChoice::Set(_, name) => format!("New cover: {name}"),
+            CoverChoice::Remove => copy::COVER_WILL_BE_REMOVED.to_string(),
+            CoverChoice::Set(_, name) => copy::new_cover(name),
         }));
         let img = match &e.cover {
-            CoverChoice::Set(bytes, _) => crate::online::artwork::decode_rgba(bytes, 400),
+            CoverChoice::Set(bytes, _) => crate::online::artwork::decode_rgba(bytes, COVER_PREVIEW_PX),
             CoverChoice::Remove => None,
-            CoverChoice::Keep => crate::online::artwork::local(&e.tracks[0]).and_then(|b| crate::online::artwork::decode_rgba(&b, 400)),
+            CoverChoice::Keep => {
+                crate::online::artwork::local(&e.tracks[0]).and_then(|b| crate::online::artwork::decode_rgba(&b, COVER_PREVIEW_PX))
+            }
         };
         match img {
             Some((w, h, px)) => {
@@ -134,9 +131,11 @@ impl App {
 
     pub(super) fn tags_action(&mut self, act: &str) {
         match act {
-            "cover-set" => {
-                let Some(p) =
-                    rfd::FileDialog::new().set_title("Choose cover art").add_filter("Images", &["jpg", "jpeg", "png"]).pick_file()
+            keys::tag_editor::COVER_SET => {
+                let Some(p) = rfd::FileDialog::new()
+                    .set_title(copy::DIALOG_CHOOSE_COVER)
+                    .add_filter(copy::FILTER_IMAGES, COVER_IMAGE_EXTENSIONS)
+                    .pick_file()
                 else {
                     return;
                 };
@@ -148,16 +147,16 @@ impl App {
                         }
                         self.push_tag_cover();
                     }
-                    _ => self.toast("That image couldn't be read"),
+                    _ => self.toast(copy::IMAGE_UNREADABLE),
                 }
             }
-            "cover-remove" => {
+            keys::tag_editor::COVER_REMOVE => {
                 if let Some(e) = self.tag_edit.as_mut() {
                     e.cover = CoverChoice::Remove;
                 }
                 self.push_tag_cover();
             }
-            "save" => self.save_tags(),
+            keys::tag_editor::SAVE => self.save_tags(),
             _ => {}
         }
     }
@@ -180,13 +179,12 @@ impl App {
         };
         self.ui.set_show_tags(false);
         if changes.is_empty() && matches!(cover, Cover::Keep) {
-            self.toast("Nothing was changed");
+            self.toast(copy::NOTHING_CHANGED);
             return;
         }
         let tracks = e.tracks;
-        let _ = e.skipped_cue;
         let tx = self.bg_tx.clone();
-        self.status(&format!("Saving tags for {} song{}\u{2026}", tracks.len(), if tracks.len() == 1 { "" } else { "s" }));
+        self.status(&copy::saving_tags(tracks.len()));
         std::thread::spawn(move || {
             let mut updated = Vec::new();
             let mut errors = Vec::new();
@@ -201,7 +199,7 @@ impl App {
                     }
                 }
             }
-            let _ = tx.send(Bg::TagsSaved(updated, errors));
+            crate::util::send_or_drop(&tx, Bg::TagsSaved(updated, errors));
         });
     }
 
@@ -214,11 +212,11 @@ impl App {
         let n = updated.len();
         match errors.first() {
             None => {
-                let m = format!("Saved tags for {n} song{}", if n == 1 { "" } else { "s" });
+                let m = copy::tags_saved(n);
                 self.status(&m);
                 self.toast(&m);
             }
-            Some(first) => self.toast(&format!("Saved {n}; {} couldn't be written ({first})", errors.len())),
+            Some(first) => self.toast(&copy::tags_partly_saved(n, errors.len(), first)),
         }
         self.reload_library_tree();
         self.refresh_playlist_tree();

@@ -18,6 +18,16 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
+use super::{frames_to_ms, ms_to_frames};
+use crate::cue::CD_FRAMES_PER_SEC;
+use crate::util::MS_PER_SEC;
+
+/// FFmpeg is asked for raw signed 32-bit samples.
+const FFMPEG_SAMPLE_BYTES: usize = 4;
+/// Frames read from FFmpeg per block, and the fewest worth returning
+/// (a pipe can hand back less than asked).
+const FFMPEG_BLOCK_FRAMES: usize = 4096;
+const FFMPEG_MIN_BLOCK_FRAMES: usize = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamSpec {
     pub rate: u32,
@@ -48,6 +58,7 @@ pub struct SymDecoder {
     pub total_frames: Option<u64>,
 }
 
+/// Probe a file's container format with Symphonia (local, HTTP or SMB).
 pub fn open_format(path: &Path) -> Result<(Box<dyn FormatReader>, Hint)> {
     let file = crate::vfs::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -74,7 +85,8 @@ impl SymDecoder {
         let cp = &track.codec_params;
         let dec = symphonia::default::get_codecs().make(cp, &DecoderOptions::default())?;
         let codec_name = symphonia::default::get_codecs().get_codec(cp.codec).map(|d| d.short_name.to_string()).unwrap_or_default();
-        let rate = cp.sample_rate.unwrap_or(44_100);
+        // A stream that doesn't state its rate is almost always CD audio.
+        let rate = cp.sample_rate.unwrap_or(super::CD_RATE_HZ);
         let spec = StreamSpec {
             rate,
             channels: cp.channels.map(|c| c.count() as u16).unwrap_or(2),
@@ -172,7 +184,7 @@ impl SymDecoder {
             if self.buf.as_ref().map(|b| (b.capacity() as u64) < need * ch as u64).unwrap_or(true) {
                 self.buf = Some(SampleBuffer::<i32>::new(need, spec));
             }
-            let buf = self.buf.as_mut().unwrap();
+            let buf = self.buf.as_mut().expect("the sample buffer was allocated above");
             buf.copy_interleaved_ref(decoded);
             let mut s: &[i32] = buf.samples();
 
@@ -200,37 +212,28 @@ fn is_integer_pcm_codec(name: &str) -> bool {
     name.starts_with("pcm_s") || name.starts_with("pcm_u") || matches!(name, "flac" | "alac" | "wavpack")
 }
 
-pub fn ms_to_frames(ms: u64, rate: u32) -> u64 {
-    ms * rate as u64 / 1000
-}
-
 /// Convert a CUE range boundary (stored as whole milliseconds derived from
 /// 1/75 s CD frames) back to an exact sample position. `cue::frames_to_ms`
 /// truncates, so the CD frame is recovered as `ceil(ms * 75 / 1000)`; the
 /// result is sample-exact (588 samples per CD frame at 44.1 kHz).
 pub fn range_ms_to_frames(ms: u64, rate: u32) -> u64 {
-    let cd = (ms * 75).div_ceil(1000);
-    if crate::cue::frames_to_ms(cd) == ms {
-        cd * rate as u64 / 75
-    } else {
-        ms_to_frames(ms, rate)
+    match cd_frame_of(ms) {
+        Some(cd) => cd * u64::from(rate) / CD_FRAMES_PER_SEC,
+        None => ms_to_frames(ms, rate),
     }
 }
 
+/// The CD frame a CUE boundary came from, if `ms` is one.
+fn cd_frame_of(ms: u64) -> Option<u64> {
+    let cd = (ms * CD_FRAMES_PER_SEC).div_ceil(MS_PER_SEC);
+    (crate::cue::frames_to_ms(cd) == ms).then_some(cd)
+}
+
+/// A boundary in seconds for FFmpeg, exact for CUE boundaries.
 fn range_ms_to_secs(ms: u64) -> f64 {
-    let cd = (ms * 75).div_ceil(1000);
-    if crate::cue::frames_to_ms(cd) == ms {
-        cd as f64 / 75.0
-    } else {
-        ms as f64 / 1000.0
-    }
-}
-
-pub fn frames_to_ms(f: u64, rate: u32) -> u64 {
-    if rate == 0 {
-        0
-    } else {
-        f * 1000 / rate as u64
+    match cd_frame_of(ms) {
+        Some(cd) => cd as f64 / CD_FRAMES_PER_SEC as f64,
+        None => ms as f64 / MS_PER_SEC as f64,
     }
 }
 
@@ -241,7 +244,7 @@ pub fn for_each_f32(path: &Path, start_ms: u64, end_ms: Option<u64>, mut f: impl
     let mut tmp = Vec::new();
     while let Some(block) = d.next_block()? {
         tmp.clear();
-        tmp.extend(block.iter().map(|&s| s as f32 / 2_147_483_648.0));
+        tmp.extend(block.iter().copied().map(super::sample_to_f32));
         let spec = d.spec();
         f(&spec, &tmp);
     }
@@ -280,6 +283,7 @@ struct ProbeFormat {
     duration: Option<String>,
 }
 
+/// Is the `ffmpeg` command installed? Needed for Opus, WavPack, APE and similar.
 pub fn ffmpeg_available() -> bool {
     std::process::Command::new("ffmpeg")
         .arg("-version")
@@ -303,11 +307,11 @@ impl FfDecoder {
         let lossless = matches!(codec_name.as_str(), "wavpack" | "ape" | "tta" | "flac" | "alac") || codec_name.starts_with("pcm_");
         let bits = st.bits_per_raw_sample.as_deref().and_then(|b| b.parse().ok()).or(st.bits_per_sample.filter(|&b| b > 0)).unwrap_or(16);
         let spec = StreamSpec {
-            rate: st.sample_rate.as_deref().and_then(|r| r.parse().ok()).unwrap_or(48_000),
+            rate: st.sample_rate.as_deref().and_then(|r| r.parse().ok()).ok_or_else(|| anyhow!("ffprobe gave no sample rate"))?,
             channels: st.channels.unwrap_or(2),
             bits: if lossless { bits } else { 0 },
         };
-        let total = p.format.and_then(|f| f.duration).and_then(|d| d.parse::<f64>().ok()).map(|d| (d * 1000.0) as u64);
+        let total = p.format.and_then(|f| f.duration).and_then(|d| d.parse::<f64>().ok()).map(|d| (d * MS_PER_SEC as f64) as u64);
         let duration_ms = match end_ms {
             Some(e) => Some(e.saturating_sub(start_ms)),
             None => total.map(|t| t.saturating_sub(start_ms)),
@@ -332,7 +336,10 @@ impl FfDecoder {
         Ok((child, out))
     }
 
+    /// Seek to `ms` from the start of the track (or CUE range).
     pub fn seek_ms(&mut self, ms: u64) -> Result<()> {
+        // FFmpeg can't seek a pipe: start a new one at the position. The old
+        // process may already have exited, which is fine.
         let _ = self.child.kill();
         let _ = self.child.wait();
         let (c, o) = Self::spawn(&self.path, self.start_ms + ms, self.end_ms)?;
@@ -341,10 +348,11 @@ impl FfDecoder {
         Ok(())
     }
 
+    /// The next block of interleaved, left-justified samples, or `None` at the end.
     pub fn next_block(&mut self) -> Result<Option<Vec<i32>>> {
         use std::io::Read;
-        let frame_bytes = 4 * self.spec.channels.max(1) as usize;
-        let mut buf = vec![0u8; frame_bytes * 4096];
+        let frame_bytes = FFMPEG_SAMPLE_BYTES * self.spec.channels.max(1) as usize;
+        let mut buf = vec![0u8; frame_bytes * FFMPEG_BLOCK_FRAMES];
         let mut filled = 0;
         while filled < buf.len() {
             let n = self.out.read(&mut buf[filled..])?;
@@ -352,7 +360,7 @@ impl FfDecoder {
                 break;
             }
             filled += n;
-            if filled % frame_bytes == 0 && filled >= frame_bytes * 1024 {
+            if filled % frame_bytes == 0 && filled >= frame_bytes * FFMPEG_MIN_BLOCK_FRAMES {
                 break;
             }
         }
@@ -366,6 +374,7 @@ impl FfDecoder {
 
 impl Drop for FfDecoder {
     fn drop(&mut self) {
+        // FFmpeg may already have finished; either way it must be reaped.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -380,9 +389,9 @@ pub enum Decoder {
 }
 
 impl Decoder {
+    /// Open a file (or a CUE range of it) with Symphonia, or FFmpeg for formats Symphonia lacks.
     pub fn open(path: &Path, start_ms: u64, end_ms: Option<u64>) -> Result<Decoder> {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if FFMPEG_EXTS.contains(&ext.as_str()) {
+        if FFMPEG_EXTS.contains(&crate::util::extension_lower(path).as_str()) {
             return Ok(Decoder::Ff(FfDecoder::open(path, start_ms, end_ms)?));
         }
         match SymDecoder::open(path, start_ms, end_ms) {
@@ -405,12 +414,14 @@ impl Decoder {
             Decoder::Ff(d) => d.duration_ms,
         }
     }
+    /// Seek to `ms` from the start of the track (or CUE range).
     pub fn seek_ms(&mut self, ms: u64) -> Result<()> {
         match self {
             Decoder::Sym(d) => d.seek_ms(ms),
             Decoder::Ff(d) => d.seek_ms(ms),
         }
     }
+    /// The next block of interleaved, left-justified samples, or `None` at the end.
     pub fn next_block(&mut self) -> Result<Option<Vec<i32>>> {
         match self {
             Decoder::Sym(d) => d.next_block(),

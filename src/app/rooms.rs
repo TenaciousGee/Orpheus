@@ -3,6 +3,15 @@
 
 //! Sonos rooms: choose which rooms play together, and set each room's volume.
 
+use super::copy;
+
+/// Sonos room volumes run from 0 to 100.
+const SONOS_VOLUME_MAX: f32 = 100.0;
+/// Sonos takes a moment to regroup; re-read the rooms after this.
+const ROOMS_SETTLE_MS: u64 = 900;
+/// While a room's slider is dragged, only a value that has held this long
+/// is sent, so the player isn't flooded with requests.
+const VOLUME_DEBOUNCE_MS: u64 = 80;
 use super::*;
 use crate::online::upnp::{self, SonosRoom};
 use crate::RoomRow;
@@ -15,11 +24,11 @@ impl App {
 
     pub(super) fn open_rooms(&mut self) {
         if self.sonos_coordinator().is_none() {
-            self.toast("Rooms are available while playing to a Sonos player");
+            self.toast(copy::ROOMS_NEED_SONOS);
             return;
         }
         self.ui.set_show_rooms(true);
-        self.ui.set_rooms_note(ss("Looking for rooms\u{2026}"));
+        self.ui.set_rooms_note(ss(copy::LOOKING_FOR_ROOMS));
         self.refresh_rooms(0);
     }
 
@@ -30,7 +39,7 @@ impl App {
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(delay_ms));
-            let _ = tx.send(Bg::SonosRooms(upnp::sonos_topology(ip).map_err(|e| format!("{e:#}"))));
+            crate::util::send_or_drop(&tx, Bg::SonosRooms(upnp::sonos_topology(ip).map_err(|e| format!("{e:#}"))));
         });
     }
 
@@ -38,7 +47,7 @@ impl App {
         let rooms = match r {
             Ok(r) => r,
             Err(e) => {
-                self.ui.set_rooms_note(ss(format!("Couldn't read the rooms: {e}")));
+                self.ui.set_rooms_note(ss(copy::rooms_unreadable(e)));
                 return;
             }
         };
@@ -70,7 +79,7 @@ impl App {
                     name: ss(&r.name),
                     in_group,
                     main: r.uuid == coord,
-                    volume: r.volume.map(|v| v as f32 / 100.0).unwrap_or(0.0),
+                    volume: r.volume.map(|v| v as f32 / SONOS_VOLUME_MAX).unwrap_or(0.0),
                     has_volume: r.volume.is_some(),
                     note: ss(if r.uuid == coord {
                         "Leads the group".to_string()
@@ -89,13 +98,9 @@ impl App {
         self.ui.set_rooms(ModelRc::from(model.clone()));
         *self.rooms_model.borrow_mut() = Some(model);
         self.ui.set_rooms_note(ss(if self.rooms.is_empty() {
-            "No rooms found".to_string()
+            copy::NO_ROOMS_FOUND.to_string()
         } else {
-            format!(
-                "{n} of {} room{} playing. Tick a room to add it; the main slider sets the whole group's volume.",
-                self.rooms.len(),
-                if self.rooms.len() == 1 { "" } else { "s" }
-            )
+            copy::rooms_note(n, self.rooms.len())
         }));
     }
 
@@ -103,7 +108,7 @@ impl App {
         let Some((coord, _)) = self.sonos_coordinator() else { return };
         let Some(room) = self.rooms.get(i.max(0) as usize).cloned() else { return };
         if room.uuid == coord {
-            self.toast("This room leads the group. To move the music elsewhere, choose another output.");
+            self.toast(copy::ROOM_LEADS_GROUP);
             return;
         }
         let joining = room.coordinator != coord;
@@ -116,15 +121,15 @@ impl App {
         std::thread::spawn(move || {
             let res = if joining { upnp::sonos_join(&room, &coord) } else { upnp::sonos_leave(&room) };
             if let Err(e) = res {
-                let _ = tx.send(Bg::Toast(format!("{}: {e}", room.name)));
+                crate::util::send_or_drop(&tx, Bg::Toast(copy::room_error(&room.name, e)));
             }
         });
-        self.refresh_rooms(900);
+        self.refresh_rooms(ROOMS_SETTLE_MS);
     }
 
     pub(super) fn room_volume(&mut self, i: i32, v: f32) {
         let Some(room) = self.rooms.get_mut(i.max(0) as usize) else { return };
-        let vol = (v.clamp(0.0, 1.0) * 100.0).round() as u8;
+        let vol = (v.clamp(0.0, 1.0) * SONOS_VOLUME_MAX).round() as u8;
         if room.volume == Some(vol) {
             return;
         }
@@ -134,7 +139,7 @@ impl App {
         if let Some(m) = self.rooms_model.borrow().as_ref() {
             let i = i.max(0) as usize;
             if let Some(mut row) = m.row_data(i) {
-                row.volume = vol as f32 / 100.0;
+                row.volume = vol as f32 / SONOS_VOLUME_MAX;
                 m.set_row_data(i, row);
             }
         }
@@ -144,7 +149,7 @@ impl App {
         let latest = self.room_volume_latest.clone();
         latest.store(gen, std::sync::atomic::Ordering::Relaxed);
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(80));
+            std::thread::sleep(Duration::from_millis(VOLUME_DEBOUNCE_MS));
             if latest.load(std::sync::atomic::Ordering::Relaxed) == gen {
                 if let Err(e) = upnp::sonos_set_room_volume(&room, vol) {
                     log::warn!("room volume: {e:#}");

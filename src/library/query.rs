@@ -87,7 +87,7 @@ fn field(name: &str) -> Option<Kind> {
 }
 
 fn num(s: &str) -> Option<f64> {
-    let s = s.trim_end_matches(|c: char| c == 'k' || c == 'K');
+    let s = s.trim_end_matches(['k', 'K']);
     s.parse::<f64>().ok()
 }
 
@@ -175,6 +175,7 @@ fn compile_term(tok: &str, now: i64, params: &mut Vec<Value>) -> Option<String> 
     Some(if neg { format!("NOT {sql}") } else { sql })
 }
 
+/// Turn a search query (see the README for its language) into SQL and parameters. `now` is for relative dates like "added<30".
 pub fn compile(q: &str, now: i64) -> Compiled {
     let mut params = Vec::new();
     let mut groups: Vec<Vec<String>> = vec![Vec::new()];
@@ -184,7 +185,7 @@ pub fn compile(q: &str, now: i64) -> Compiled {
             continue;
         }
         if let Some(c) = compile_term(&tok, now, &mut params) {
-            groups.last_mut().unwrap().push(c);
+            groups.last_mut().expect("groups starts with one entry and only grows").push(c);
         }
     }
     let ors: Vec<String> = groups.into_iter().filter(|g| !g.is_empty()).map(|g| format!("({})", g.join(" AND "))).collect();

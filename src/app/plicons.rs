@@ -14,6 +14,19 @@ use std::collections::HashMap;
 /// Icon size in pixels (shown at 44 logical pixels, so sharp on HiDPI screens too).
 pub const SIZE: u32 = 96;
 const MAX_SLICES: usize = 4;
+/// Covers are decoded at most this size before being cropped and scaled.
+const COVER_DECODE_PX: u32 = 400;
+const BACKGROUND: image::Rgba<u8> = image::Rgba([30, 30, 34, 255]);
+/// The thin seam drawn between slices: black, mostly opaque.
+const SEAM: image::Rgba<u8> = image::Rgba([0, 0, 0, 200]);
+/// Placeholder gradient: two colours (hue offset, saturation, lightness)
+/// derived from the album name, so each album keeps its own colours.
+const PLACEHOLDER_HUE_SHIFT_DEG: f32 = 40.0;
+const PLACEHOLDER_LIGHT: (f32, f32) = (0.45, 0.42);
+const PLACEHOLDER_DARK: (f32, f32) = (0.5, 0.22);
+const DEGREES_PER_TURN: f32 = 360.0;
+/// HSL hue sectors are 60 degrees wide.
+const DEGREES_PER_HUE_SECTOR: f32 = 60.0;
 
 /// The albums to show for a list of tracks: one representative track per
 /// album, most tracks first (ties go to the album that appears first).
@@ -42,13 +55,13 @@ pub fn signature(albums: &[Track]) -> String {
 /// Build the mosaic as RGBA.
 pub fn render(albums: &[Track]) -> Vec<u8> {
     let s = SIZE;
-    let mut out = image::RgbaImage::from_pixel(s, s, image::Rgba([30, 30, 34, 255]));
+    let mut out = image::RgbaImage::from_pixel(s, s, BACKGROUND);
     let n = albums.len().max(1) as u32;
     for (i, t) in albums.iter().enumerate() {
         let x0 = i as u32 * s / n;
         let x1 = (i as u32 + 1) * s / n;
         let cover = artwork::local(t)
-            .and_then(|b| artwork::decode_rgba(&b, 400))
+            .and_then(|b| artwork::decode_rgba(&b, COVER_DECODE_PX))
             .and_then(|(w, h, px)| image::RgbaImage::from_raw(w, h, px))
             .map(|img| square(&img, s));
         let slice_w = x1 - x0;
@@ -66,7 +79,7 @@ pub fn render(albums: &[Track]) -> Vec<u8> {
         // A thin dark seam between slices.
         if i > 0 {
             for y in 0..s {
-                out.put_pixel(x0, y, image::Rgba([0, 0, 0, 200]));
+                out.put_pixel(x0, y, SEAM);
             }
         }
     }
@@ -87,17 +100,19 @@ fn placeholder(t: &Track, x: u32, y: u32, s: u32) -> image::Rgba<u8> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     album_key(t).hash(&mut h);
     let v = h.finish();
-    let hue = (v % 360) as f32;
-    let (r1, g1, b1) = hsl(hue, 0.45, 0.42);
-    let (r2, g2, b2) = hsl((hue + 40.0) % 360.0, 0.5, 0.22);
+    let hue = (v % DEGREES_PER_TURN as u64) as f32;
+    let (r1, g1, b1) = hsl(hue, PLACEHOLDER_LIGHT.0, PLACEHOLDER_LIGHT.1);
+    let (r2, g2, b2) = hsl((hue + PLACEHOLDER_HUE_SHIFT_DEG) % DEGREES_PER_TURN, PLACEHOLDER_DARK.0, PLACEHOLDER_DARK.1);
     let k = (x + y) as f32 / (2 * s) as f32;
     let mix = |a: f32, b: f32| ((a + (b - a) * k) * 255.0) as u8;
     image::Rgba([mix(r1, r2), mix(g1, g2), mix(b1, b2), 255])
 }
 
+/// HSL to RGB (all 0..1 except the hue in degrees), the standard formula:
+/// https://en.wikipedia.org/wiki/HSL_and_HSV#HSL_to_RGB
 fn hsl(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-    let hp = h / 60.0;
+    let hp = h / DEGREES_PER_HUE_SECTOR;
     let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
     let (r, g, b) = match hp as u32 {
         0 => (c, x, 0.0),
@@ -124,7 +139,7 @@ impl App {
             let tx = self.bg_tx.clone();
             std::thread::spawn(move || {
                 let px = render(&albums);
-                let _ = tx.send(Bg::PlaylistIcon(id, sig, px));
+                crate::util::send_or_drop(&tx, Bg::PlaylistIcon(id, sig, px));
             });
         }
     }

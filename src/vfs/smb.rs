@@ -175,14 +175,27 @@ fn c(url: &str) -> io::Result<CString> {
     CString::new(url).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad SMB path"))
 }
 
+// errno values libsmbclient reports (Linux numbering).
+const EPERM: i32 = 1;
+const ENOENT: i32 = 2;
+const EACCES: i32 = 13;
+const ECONNREFUSED: i32 = 111;
+const ETIMEDOUT: i32 = 110;
+const EHOSTUNREACH: i32 = 113;
+
+/// What an errno means for someone connecting to a share.
+fn explain_errno(errno: Option<i32>) -> Option<&'static str> {
+    match errno? {
+        EACCES | EPERM => Some("access denied: check the user name and password"),
+        ENOENT => Some("not found"),
+        ETIMEDOUT | EHOSTUNREACH | ECONNREFUSED => Some("the server can't be reached"),
+        _ => None,
+    }
+}
+
 fn last_err(what: &str, url: &str) -> io::Error {
     let e = io::Error::last_os_error();
-    let msg = match e.raw_os_error() {
-        Some(13) | Some(1) => "access denied: check the user name and password".to_string(),
-        Some(2) => "not found".to_string(),
-        Some(110) | Some(113) | Some(111) => "the server can't be reached".to_string(),
-        _ => e.to_string(),
-    };
+    let msg = explain_errno(e.raw_os_error()).map_or_else(|| e.to_string(), str::to_string);
     io::Error::new(e.kind(), format!("{what} {url}: {msg}"))
 }
 
@@ -247,6 +260,7 @@ pub struct SmbFile {
 }
 
 impl SmbFile {
+    /// Open a file on a share for reading, with the saved sign-in.
     pub fn open(url: &str) -> io::Result<SmbFile> {
         let api = api()?.lock();
         let cu = c(url)?;

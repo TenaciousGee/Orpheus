@@ -14,6 +14,7 @@ fn labels() -> &'static RwLock<HashMap<String, String>> {
     L.get_or_init(Default::default)
 }
 
+/// Update the badge labels shown for network sources.
 pub fn set(sources: &[NetSource]) {
     *labels().write() = sources.iter().map(|s| (s.root.clone(), s.label.clone())).collect();
 }

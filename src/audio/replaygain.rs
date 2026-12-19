@@ -24,15 +24,34 @@ pub struct TrackScan {
 
 /// Measure one track (or CUE range).
 pub fn scan_track(t: &Track) -> Result<TrackScan> {
+    // The decoder calls back once per block and can't be stopped early, so
+    // the first measuring error is kept and returned after it finishes.
     let mut meter: Option<EbuR128> = None;
+    let mut failure: Option<ebur128::Error> = None;
     super::decoder::for_each_f32(&t.path, t.start_ms, t.end_ms, |spec, block| {
-        let m = meter.get_or_insert_with(|| EbuR128::new(spec.channels as u32, spec.rate, Mode::I | Mode::SAMPLE_PEAK).expect("ebur128"));
-        let _ = m.add_frames_f32(block);
+        if failure.is_some() {
+            return;
+        }
+        if meter.is_none() {
+            match EbuR128::new(u32::from(spec.channels), spec.rate, Mode::I | Mode::SAMPLE_PEAK) {
+                Ok(m) => meter = Some(m),
+                Err(e) => {
+                    failure = Some(e);
+                    return;
+                }
+            }
+        }
+        if let Some(Err(e)) = meter.as_mut().map(|m| m.add_frames_f32(block)) {
+            failure = Some(e);
+        }
     })?;
+    if let Some(e) = failure {
+        return Err(anyhow::anyhow!("measuring loudness: {e}"));
+    }
     let meter = meter.ok_or_else(|| anyhow::anyhow!("no audio decoded"))?;
     let lufs = meter.loudness_global()?;
     let ch = meter.channels();
-    let peak = (0..ch).map(|c| meter.sample_peak(c).unwrap_or(0.0)).fold(0.0f64, f64::max);
+    let peak = (0..ch).map(|c| meter.sample_peak(c)).collect::<Result<Vec<f64>, _>>()?.into_iter().fold(0.0f64, f64::max);
     Ok(TrackScan { id: t.id, gain: Gain { gain_db: (REFERENCE_LUFS - lufs) as f32, peak: peak as f32 }, meter })
 }
 
@@ -70,7 +89,7 @@ pub fn playback_gain(t: &Track, s: &ReplayGainSettings, album_context: bool) -> 
         Some((g, p)) => (g + s.preamp_db, p),
         None => (s.fallback_db, None),
     };
-    let mut lin = 10f32.powf(db / 20.0);
+    let mut lin = super::db_to_gain(f64::from(db)) as f32;
     if s.prevent_clipping {
         if let Some(p) = peak.filter(|&p| p > 0.0) {
             lin = lin.min(1.0 / p);
@@ -89,7 +108,7 @@ pub fn write_tags(t: &Track, track: Gain, album: Option<Gain>) -> Result<()> {
         None => {
             let tt = tagged.primary_tag_type();
             tagged.insert_tag(lofty::tag::Tag::new(tt));
-            tagged.primary_tag_mut().unwrap()
+            tagged.primary_tag_mut().expect("the primary tag was just inserted")
         }
     };
     tag.insert_text(ItemKey::ReplayGainTrackGain, format!("{:.2} dB", track.gain_db));
@@ -102,6 +121,7 @@ pub fn write_tags(t: &Track, track: Gain, album: Option<Gain>) -> Result<()> {
     Ok(())
 }
 
+/// Parse a gain tag such as "-6.50 dB" (the unit is optional).
 pub fn parse_gain(s: &str) -> Option<f32> {
     s.trim().trim_end_matches(|c: char| c.is_alphabetic() || c.is_whitespace()).trim().parse().ok()
 }

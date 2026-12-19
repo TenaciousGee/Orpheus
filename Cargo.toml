@@ -1,10 +1,12 @@
 [package]
 name = "orpheus"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.95"
 description = "Audiophile music player for Linux"
 license = "GPL-3.0-or-later"
+repository = "https://github.com/TenaciousGee/Orpheus"
+homepage = "https://github.com/TenaciousGee/Orpheus"
 readme = "README.md"
 keywords = ["audio", "music-player", "bit-perfect", "sonos", "linux"]
 categories = ["multimedia::audio"]

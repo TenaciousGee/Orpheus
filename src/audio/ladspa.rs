@@ -27,6 +27,21 @@ const HINT_SAMPLE_RATE: c_int = 0x8;
 const HINT_LOGARITHMIC: c_int = 0x10;
 const HINT_INTEGER: c_int = 0x20;
 const HINT_DEFAULT_MASK: c_int = 0x3C0;
+// Default-value hints, from ladspa.h (LADSPA_HINT_DEFAULT_*). "Low",
+// "middle" and "high" are a quarter, half and three quarters of the way
+// between the bounds (on a log scale for logarithmic controls).
+const HINT_DEFAULT_MINIMUM: i32 = 0x40;
+const HINT_DEFAULT_LOW: i32 = 0x80;
+const HINT_DEFAULT_MIDDLE: i32 = 0xC0;
+const HINT_DEFAULT_HIGH: i32 = 0x100;
+const HINT_DEFAULT_MAXIMUM: i32 = 0x140;
+const HINT_DEFAULT_0: i32 = 0x200;
+const HINT_DEFAULT_1: i32 = 0x240;
+const HINT_DEFAULT_100: i32 = 0x280;
+const HINT_DEFAULT_440: i32 = 0x2C0;
+/// Some ranges scale with the sample rate; listing plugins uses this one
+/// (the real rate applies once a plugin runs).
+const DESCRIBE_AT_RATE_HZ: f32 = 48_000.0;
 
 #[repr(C)]
 struct RangeHint {
@@ -159,15 +174,15 @@ fn control_from_hint(name: String, h: &RangeHint, rate: f32) -> Control {
     let log = h.hint & HINT_LOGARITHMIC != 0 && min > 0.0;
     let mix = |t: f32| if log { (min.ln() * (1.0 - t) + max.ln() * t).exp() } else { min * (1.0 - t) + max * t };
     let default = match h.hint & HINT_DEFAULT_MASK {
-        0x40 => min,
-        0x80 => mix(0.25),
-        0xC0 => mix(0.5),
-        0x100 => mix(0.75),
-        0x140 => max,
-        0x200 => 0.0,
-        0x240 => 1.0,
-        0x280 => 100.0,
-        0x2C0 => 440.0,
+        HINT_DEFAULT_MINIMUM => min,
+        HINT_DEFAULT_LOW => mix(0.25),
+        HINT_DEFAULT_MIDDLE => mix(0.5),
+        HINT_DEFAULT_HIGH => mix(0.75),
+        HINT_DEFAULT_MAXIMUM => max,
+        HINT_DEFAULT_0 => 0.0,
+        HINT_DEFAULT_1 => 1.0,
+        HINT_DEFAULT_100 => 100.0,
+        HINT_DEFAULT_440 => 440.0,
         _ => {
             if min <= 0.0 && max >= 0.0 {
                 0.0
@@ -196,7 +211,7 @@ pub fn scan() -> Vec<PluginInfo> {
                     break;
                 }
                 let d = unsafe { &*d };
-                let (ai, ao, controls) = controls_of(d, 48000.0);
+                let (ai, ao, controls) = controls_of(d, DESCRIBE_AT_RATE_HZ);
                 out.push(PluginInfo {
                     path: p.to_string_lossy().into_owned(),
                     label: cstr(d.label),
@@ -209,7 +224,7 @@ pub fn scan() -> Vec<PluginInfo> {
             }
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out.dedup_by(|a, b| a.label == b.label && a.name == b.name);
     out
 }
@@ -224,7 +239,7 @@ pub fn describe(path: &str, label: &str) -> Option<PluginInfo> {
         }
         let d = unsafe { &*d };
         if cstr(d.label) == label {
-            let (ai, ao, controls) = controls_of(d, 48000.0);
+            let (ai, ao, controls) = controls_of(d, DESCRIBE_AT_RATE_HZ);
             return Some(PluginInfo {
                 path: path.into(),
                 label: label.into(),
@@ -247,9 +262,12 @@ pub struct Instance {
     stereo: bool,
     audio_in: Vec<usize>,
     audio_out: Vec<usize>,
-    /// Control values live here; their addresses are given to the plugin.
+    /// Control values live here; their addresses are given to the plugin,
+    /// which reads them through those pointers (so Rust never does).
+    #[allow(dead_code)]
     controls: Box<[Data]>,
     /// Output control ports (meters etc.) still need somewhere to write.
+    #[allow(dead_code)]
     sinks: Box<[Data]>,
     inbuf: Vec<Vec<Data>>,
     outbuf: Vec<Vec<Data>>,
@@ -261,6 +279,7 @@ unsafe impl Send for Instance {}
 const BLOCK: usize = 4096;
 
 impl Instance {
+    /// Load and start a plugin for this rate and channel count (one instance per channel for mono plugins).
     pub fn new(slot: &PluginSlot, rate: u32, channels: usize) -> Result<Instance> {
         let (lib, f) = open(Path::new(&slot.path))?;
         let mut found = std::ptr::null();
@@ -300,12 +319,11 @@ impl Instance {
         }
         let mut sinks: Box<[Data]> = vec![0.0; out_ctl.len()].into_boxed_slice();
         let n_handles = if stereo { 1 } else { channels.max(1) };
-        let (instantiate, connect, run) = (
-            d.instantiate.ok_or_else(|| anyhow!("no instantiate"))?,
-            d.connect_port.ok_or_else(|| anyhow!("no connect_port"))?,
-            d.run.ok_or_else(|| anyhow!("no run"))?,
-        );
-        let _ = run;
+        let (instantiate, connect) =
+            (d.instantiate.ok_or_else(|| anyhow!("no instantiate"))?, d.connect_port.ok_or_else(|| anyhow!("no connect_port"))?);
+        // `run` is looked up again on every block; check now that it exists,
+        // so a broken plugin is refused when it's added rather than later.
+        d.run.ok_or_else(|| anyhow!("no run"))?;
         let mut handles = Vec::new();
         for _ in 0..n_handles {
             let h = unsafe { instantiate(found, rate as c_ulong) };
@@ -339,6 +357,7 @@ impl Instance {
     }
 
     /// Process planar audio in place.
+    #[allow(clippy::needless_range_loop, reason = "the index walks several per-channel arrays in step")]
     pub fn run(&mut self, planes: &mut [Vec<f32>]) {
         let d = unsafe { &*self.desc };
         let (Some(connect), Some(run)) = (d.connect_port, d.run) else { return };
@@ -376,8 +395,6 @@ impl Instance {
             }
             start += n;
         }
-        let _ = &self.sinks;
-        let _ = &self.controls;
     }
 }
 
@@ -408,7 +425,6 @@ mod tests {
         let h = RangeHint { hint: HINT_BOUNDED_BELOW | HINT_BOUNDED_ABOVE | HINT_LOGARITHMIC | 0xC0, lower: 20.0, upper: 20000.0 };
         let c = control_from_hint("Freq".into(), &h, 48000.0);
         assert!((c.default - 632.46).abs() < 1.0, "{}", c.default);
-        let _ = HINT_INTEGER;
     }
 
     /// Runs a real plugin when one is installed (e.g. swh-plugins' "amp").

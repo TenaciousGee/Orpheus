@@ -3,8 +3,10 @@
 
 //! Output selection (route + device), network players and the settings dialog.
 
+use super::copy;
 use super::*;
 use crate::audio::engine::{available_routes, list_devices_for};
+use crate::config::{BUFFER_MS_RANGE, RESCAN_MINUTES_RANGE, SPECTRUM_BANDS_RANGE};
 use crate::online::upnp::{self, RendererSession};
 
 fn route_help(r: Route) -> &'static str {
@@ -80,7 +82,7 @@ impl App {
         let names: Vec<SharedString> = devs.iter().map(|d| ss(&d.name)).collect();
         let details: Vec<SharedString> = devs.iter().map(|d| ss(&d.detail)).collect();
         if devs.is_empty() {
-            self.ui.set_out_devices(ModelRc::from(Rc::new(VecModel::from(vec![ss("No devices found")]))));
+            self.ui.set_out_devices(ModelRc::from(Rc::new(VecModel::from(vec![ss(copy::NO_DEVICES_FOUND)]))));
         } else {
             self.ui.set_out_devices(ModelRc::from(Rc::new(VecModel::from(names))));
         }
@@ -114,7 +116,7 @@ impl App {
     }
 
     pub(super) fn push_players(&mut self) {
-        let mut v = vec![ss("None (play on this computer)")];
+        let mut v = vec![ss(copy::NO_NETWORK_PLAYER)];
         v.extend(self.renderers.iter().map(|r| ss(r.label())));
         let idx = self.remote_name.as_ref().and_then(|n| self.renderers.iter().position(|r| &r.label() == n)).map(|i| i + 1).unwrap_or(0);
         self.ui.set_players(ModelRc::from(Rc::new(VecModel::from(v))));
@@ -127,7 +129,7 @@ impl App {
         let mut out = self.settings.output.clone();
         out.bit_perfect = ui.get_set_bit_perfect();
         out.allow_resample = ui.get_set_allow_resample();
-        out.buffer_ms = ui.get_set_buffer_ms().clamp(100, 4000) as u32;
+        out.buffer_ms = ui.get_set_buffer_ms().clamp(BUFFER_MS_RANGE.0, BUFFER_MS_RANGE.1) as u32;
         out.dither = ui.get_set_dither();
         if let Some(route) = self.routes.get(ui.get_route_index().max(0) as usize) {
             out.route = route.key().to_string();
@@ -160,8 +162,8 @@ impl App {
         self.settings.save_artwork_to_folder = ui.get_set_art_to_folder();
         self.settings.online_lyrics = ui.get_set_online_lyrics();
         self.settings.network_renderers = ui.get_set_renderers();
-        self.settings.visuals.spectrum_bands = ui.get_set_bands().clamp(12, 128) as u32;
-        self.settings.rescan_minutes = ui.get_set_rescan_minutes().clamp(0, 1440) as u32;
+        self.settings.visuals.spectrum_bands = ui.get_set_bands().clamp(SPECTRUM_BANDS_RANGE.0, SPECTRUM_BANDS_RANGE.1) as u32;
+        self.settings.rescan_minutes = ui.get_set_rescan_minutes().clamp(RESCAN_MINUTES_RANGE.0, RESCAN_MINUTES_RANGE.1) as u32;
         self.analyser.set_bands(self.settings.visuals.spectrum_bands as usize);
 
         self.read_quick_settings();
@@ -201,7 +203,7 @@ impl App {
         if let Some(id) = self.now.as_ref().map(|t| t.id) {
             self.set_now(id);
         }
-        self.toast("Settings saved");
+        self.toast(copy::SETTINGS_SAVED);
     }
 
     // ------------------------------------------------------------------
@@ -213,12 +215,12 @@ impl App {
         }
         self.searching_players = true;
         self.ui.set_searching_players(true);
-        self.ui.set_player_status(ss("Searching the network\u{2026}"));
+        self.ui.set_player_status(ss(copy::SEARCHING_NETWORK));
         let tx = self.bg_tx.clone();
         let extra = self.settings.extra_players.clone();
         std::thread::spawn(move || {
             let r = upnp::discover(Duration::from_secs(3), &extra);
-            let _ = tx.send(Bg::Renderers(r));
+            crate::util::send_or_drop(&tx, Bg::Renderers(r));
         });
     }
 
@@ -243,7 +245,7 @@ impl App {
             "No Sonos or UPnP players found. If they are on this network, a firewall may be blocking discovery: add a player by its IP address (in the Sonos app: Settings > System > About My System).".to_string()
         };
         self.ui.set_player_status(ss(&msg));
-        self.status(if n > 0 { "Network players found" } else { "No network players found" });
+        self.status(copy::network_players_scan(n));
     }
 
     pub(super) fn add_player(&mut self, addr: &str) {
@@ -251,11 +253,11 @@ impl App {
         if addr.is_empty() {
             return;
         }
-        self.ui.set_player_status(ss(format!("Contacting {addr}\u{2026}")));
+        self.ui.set_player_status(ss(copy::contacting(&addr)));
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             let r = upnp::probe(&addr).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Bg::PlayerAdded(addr, r));
+            crate::util::send_or_drop(&tx, Bg::PlayerAdded(addr, r));
         });
     }
 
@@ -278,11 +280,11 @@ impl App {
                     if let Some(i) = self.renderers.iter().position(|x| x.label() == label) {
                         self.ui.set_player_index(i as i32 + 1);
                     }
-                    self.ui.set_player_status(ss(format!("Added {label}. Press Apply to play through it. It will be remembered.")));
+                    self.ui.set_player_status(ss(copy::player_added(&label)));
                 }
                 self.ui.set_add_player_text(ss(""));
             }
-            Err(e) => self.ui.set_player_status(ss(format!("Couldn't reach a player at {addr}: {e}"))),
+            Err(e) => self.ui.set_player_status(ss(copy::no_player_at(&addr, e))),
         }
     }
 
@@ -300,14 +302,18 @@ impl App {
 
     pub(super) fn connect_remote(&mut self, r: Renderer) {
         let port = self.settings.stream_port;
-        if std::panic::catch_unwind(|| shared_server(port)).is_err() {
-            self.toast("Cannot start the streaming server");
-            return;
-        }
+        let server = match shared_server(port) {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("streaming server on port {port}: {e:#}");
+                self.toast(&copy::streaming_server_failed(port, e));
+                return;
+            }
+        };
         let session = match RendererSession::new(r.clone()) {
             Ok(s) => s,
             Err(e) => {
-                self.toast(&format!("Cannot reach {}: {e}", r.name));
+                self.toast(&copy::cannot_reach(&r.name, e));
                 return;
             }
         };
@@ -315,16 +321,16 @@ impl App {
         self.engine.send(Cmd::Stop);
         let (tx, rx) = crossbeam_channel::unbounded::<RemoteCmd>();
         let bg = self.bg_tx.clone();
-        let server = MediaServerHandle::new(port);
         std::thread::Builder::new()
             .name("orpheus-remote".into())
             .spawn(move || {
                 for cmd in rx {
                     let res: anyhow::Result<()> = match cmd {
                         RemoteCmd::Play(t, next) => {
-                            let r = session.play(server.get(), &t);
+                            let r = session.play(&server, &t);
                             if let (Ok(()), Some(n)) = (&r, next) {
-                                let _ = session.set_next(server.get(), &n);
+                                // Without a queued next track the player just stops at the end of this one.
+                                crate::util::log_failure("queueing the next track on the player", session.set_next(&server, &n));
                             }
                             r
                         }
@@ -334,13 +340,13 @@ impl App {
                         RemoteCmd::Seek(ms) => session.seek(ms),
                         RemoteCmd::Volume(v) => session.set_volume(v),
                         RemoteCmd::Poll(gen, with_volume) => {
-                            let _ = bg.send(Bg::Remote(gen, session.status(with_volume).map_err(|e| format!("{e:#}"))));
+                            crate::util::send_or_drop(&bg, Bg::Remote(gen, session.status(with_volume).map_err(|e| format!("{e:#}"))));
                             Ok(())
                         }
-                        RemoteCmd::SetNext(n) => session.set_next(server.get(), &n),
+                        RemoteCmd::SetNext(n) => session.set_next(&server, &n),
                     };
                     if let Err(e) = res {
-                        let _ = bg.send(Bg::Remote(u64::MAX, Err(format!("{e:#}"))));
+                        crate::util::send_or_drop(&bg, Bg::Remote(super::REMOTE_GEN_UNSOLICITED, Err(format!("{e:#}"))));
                     }
                 }
             })
@@ -351,7 +357,7 @@ impl App {
         self.ui.set_sonos_connected(r.is_sonos);
         self.remote_bump();
         self.restore_output_volume();
-        self.toast(&format!("Now playing through {}", r.name));
+        self.toast(&copy::now_playing_through(&r.name));
         // Carry on with the current track if something was playing locally.
         if self.queue.current.is_some() && was_playing {
             self.play_current();
@@ -362,7 +368,7 @@ impl App {
         self.mirror = None;
         self.remote_clock.reset();
         if let Some(tx) = self.remote_tx.take() {
-            let _ = tx.send(RemoteCmd::Stop);
+            crate::util::send_or_drop(&tx, RemoteCmd::Stop);
         }
         self.remote_name = None;
         self.remote_renderer = None;

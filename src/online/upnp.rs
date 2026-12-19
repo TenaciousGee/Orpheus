@@ -32,6 +32,68 @@ const RC: &str = "urn:schemas-upnp-org:service:RenderingControl:1";
 const GRC: &str = "urn:schemas-upnp-org:service:GroupRenderingControl:1";
 const ZGT: &str = "urn:schemas-upnp-org:service:ZoneGroupTopology:1";
 
+// --- Discovery -------------------------------------------------------------
+
+/// SSDP: devices answer a multicast M-SEARCH sent to this address.
+const SSDP_MULTICAST: &str = "239.255.255.250:1900";
+const SSDP_PORT: u16 = 1900;
+/// Hops a search may travel: the home network, not beyond.
+const SSDP_TTL_HOPS: u32 = 4;
+/// Seconds devices may wait before answering (spreads replies out).
+const SSDP_MX_SECS: u32 = 1;
+const SSDP_POLL_MS: u64 = 100;
+const SSDP_REPLY_MAX_BYTES: usize = 2048;
+/// UDP is lossy: the search is sent again this far (1/n) into the wait.
+const SSDP_RESEND_AFTER_FRACTION: u32 = 3;
+/// Device types players answer to.
+const SSDP_PLAYER_TARGETS: &[&str] = &["urn:schemas-upnp-org:device:ZonePlayer:1", "urn:schemas-upnp-org:device:MediaRenderer:1"];
+
+/// Sonos players' control port and paths.
+pub const SONOS_PORT: u16 = 1400;
+const SONOS_DESCRIPTION_PATH: &str = "/xml/device_description.xml";
+const SONOS_TOPOLOGY_PATH: &str = "/ZoneGroupTopology/Control";
+
+/// The port scan (for networks where SSDP replies don't arrive): hosts per
+/// thread, and how long to wait for each to accept a connection.
+const PORT_SCAN_HOSTS_PER_THREAD: usize = 8;
+const PORT_SCAN_CONNECT_TIMEOUT_MS: u64 = 350;
+/// Hosts 1 to 254 of each /24 network (0 and 255 are not hosts).
+const PORT_SCAN_FIRST_HOST: u8 = 1;
+const PORT_SCAN_LAST_HOST: u8 = 254;
+/// Carrier-grade NAT (100.64.0.0/10) counts as local too: some home networks use it.
+const CGNAT_FIRST_OCTET: u8 = 100;
+const CGNAT_SECOND_OCTETS: std::ops::Range<u8> = 64..128;
+
+const DESCRIBE_TIMEOUT_SECS: u64 = 3;
+const SOAP_TIMEOUT_SECS: u64 = 5;
+
+// --- What players can take as-is ------------------------------------------
+
+/// Sonos S2 (app version 12 and later) plays 24-bit FLAC; S1 only 16-bit.
+const SONOS_S2_FIRST_MAJOR_VERSION: u32 = 12;
+const SONOS_MAX_RATE_HZ: u32 = 48_000;
+const UPNP_MAX_RATE_HZ: u32 = 192_000;
+const HI_RES_BITS: u32 = 24;
+const CD_BITS: u32 = 16;
+/// UPnP volumes run 0 to 100.
+const UPNP_VOLUME_MAX: f32 = 100.0;
+
+// --- WAV streams (for what a player can't take as-is) ----------------------
+
+const WAV_HEADER_BYTES: u64 = 44;
+/// The RIFF size field counts everything after its own 8-byte chunk header.
+const RIFF_CHUNK_HEADER_BYTES: u32 = 8;
+const WAV_FMT_CHUNK_BYTES: u32 = 16;
+const WAV_FORMAT_PCM: u16 = 1;
+const WAV_BITS: u16 = 16;
+const WAV_BYTES_PER_SAMPLE: u16 = 2;
+/// Keeps the RIFF size field (data plus header) within a u32.
+const WAV_MAX_DATA_BYTES: u64 = u32::MAX as u64 - 64;
+/// Rates above Sonos's limit go down to whichever of these the source is a
+/// multiple of (88.2 kHz to 44.1 kHz, 96 kHz to 48 kHz), the gentlest conversion.
+const RATE_FAMILY_44K_HZ: u32 = 44_100;
+const RATE_FAMILY_48K_HZ: u32 = 48_000;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Renderer {
     pub name: String,
@@ -50,6 +112,7 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    /// "Sonos: Living Room" style name shown in the output lists.
     pub fn label(&self) -> String {
         if self.is_sonos {
             format!("Sonos: {}", self.name)
@@ -61,6 +124,7 @@ impl Renderer {
     }
 }
 
+/// The text of the first `<name>` element. UPnP replies are small and regular, so a full XML parse isn't needed.
 pub(crate) fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     let open = format!("<{name}>");
     let close = format!("</{name}>");
@@ -76,6 +140,7 @@ fn attr(el: &str, name: &str) -> Option<String> {
     Some(unescape(&el[s..e]))
 }
 
+/// Undo XML escaping (UPnP nests escaped XML inside replies).
 pub(crate) fn unescape(s: &str) -> String {
     s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
@@ -98,7 +163,20 @@ fn ipv4_interfaces() -> Vec<(Ipv4Addr, Ipv4Addr)> {
 }
 
 fn ssdp_search(wait: Duration) -> Vec<String> {
-    ssdp_search_for(wait, &["urn:schemas-upnp-org:device:ZonePlayer:1", "urn:schemas-upnp-org:device:MediaRenderer:1"])
+    ssdp_search_for(wait, SSDP_PLAYER_TARGETS)
+}
+
+/// The SSDP search message for one device type.
+fn m_search(target: &str) -> String {
+    format!("M-SEARCH * HTTP/1.1\r\nHOST: {SSDP_MULTICAST}\r\nMAN: \"ssdp:discover\"\r\nMX: {SSDP_MX_SECS}\r\nST: {target}\r\n\r\n")
+}
+
+/// The LOCATION header of an SSDP reply: the device's description URL.
+fn ssdp_location(reply: &str) -> Option<String> {
+    reply.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("location").then(|| v.trim().to_string())
+    })
 }
 
 /// Description URLs of devices answering an M-SEARCH for any of `targets`.
@@ -110,24 +188,29 @@ pub(crate) fn ssdp_search_for(wait: Duration, targets: &[&str]) -> Vec<String> {
         if s.bind(&SocketAddrV4::new(ip, 0).into()).is_err() {
             continue;
         }
-        let _ = s.set_multicast_if_v4(&ip);
-        let _ = s.set_multicast_ttl_v4(4);
+        // Without these the search may leave by the wrong interface or not at all.
+        if let Err(e) = s.set_multicast_if_v4(&ip).and_then(|_| s.set_multicast_ttl_v4(SSDP_TTL_HOPS)) {
+            log::debug!("SSDP on {ip}: {e}");
+            continue;
+        }
         let sock: UdpSocket = s.into();
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
-        socks.push(sock);
+        if sock.set_read_timeout(Some(Duration::from_millis(SSDP_POLL_MS))).is_ok() {
+            socks.push(sock);
+        }
     }
     if socks.is_empty() {
         if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
-            let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
-            socks.push(s);
+            if s.set_read_timeout(Some(Duration::from_millis(SSDP_POLL_MS))).is_ok() {
+                socks.push(s);
+            }
         }
     }
     let send = |socks: &[UdpSocket]| {
         for sock in socks {
             for st in targets {
-                let msg =
-                    format!("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {st}\r\n\r\n");
-                let _ = sock.send_to(msg.as_bytes(), "239.255.255.250:1900");
+                if let Err(e) = sock.send_to(m_search(st).as_bytes(), SSDP_MULTICAST) {
+                    log::debug!("SSDP search: {e}");
+                }
             }
         }
     };
@@ -135,23 +218,17 @@ pub(crate) fn ssdp_search_for(wait: Duration, targets: &[&str]) -> Vec<String> {
     let mut locations = Vec::new();
     let t = Instant::now();
     let mut resent = false;
-    let mut buf = [0u8; 2048];
+    let mut buf = [0u8; SSDP_REPLY_MAX_BYTES];
     while t.elapsed() < wait {
-        if !resent && t.elapsed() > wait / 3 {
-            send(&socks); // UDP is lossy: ask twice
+        if !resent && t.elapsed() > wait / SSDP_RESEND_AFTER_FRACTION {
+            send(&socks);
             resent = true;
         }
         for sock in &socks {
             while let Ok((n, _)) = sock.recv_from(&mut buf) {
-                let s = String::from_utf8_lossy(&buf[..n]);
-                for line in s.lines() {
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("location") {
-                            let v = v.trim().to_string();
-                            if !locations.contains(&v) {
-                                locations.push(v);
-                            }
-                        }
+                if let Some(loc) = ssdp_location(&String::from_utf8_lossy(&buf[..n])) {
+                    if !locations.contains(&loc) {
+                        locations.push(loc);
                     }
                 }
             }
@@ -160,13 +237,15 @@ pub(crate) fn ssdp_search_for(wait: Duration, targets: &[&str]) -> Vec<String> {
     locations
 }
 
+/// Addresses worth scanning: private ranges and carrier-grade NAT.
 fn private(ip: Ipv4Addr) -> bool {
-    ip.is_private() || ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1])
+    let o = ip.octets();
+    ip.is_private() || (o[0] == CGNAT_FIRST_OCTET && CGNAT_SECOND_OCTETS.contains(&o[1]))
 }
 
-/// Probe every host on the local /24 networks for Sonos (TCP 1400).
+/// Probe every host on the local /24 networks for Sonos.
 fn sonos_port_scan() -> Vec<String> {
-    port_scan(1400, "/xml/device_description.xml")
+    port_scan(SONOS_PORT, SONOS_DESCRIPTION_PATH)
 }
 
 /// Description URLs (`http://host:port{path}`) for every host on the local
@@ -178,7 +257,7 @@ pub(crate) fn port_scan(port: u16, path: &'static str) -> Vec<String> {
             continue;
         }
         let o = ip.octets();
-        for h in 1..255u8 {
+        for h in PORT_SCAN_FIRST_HOST..=PORT_SCAN_LAST_HOST {
             let t = Ipv4Addr::new(o[0], o[1], o[2], h);
             if t != ip {
                 targets.push(t);
@@ -188,21 +267,24 @@ pub(crate) fn port_scan(port: u16, path: &'static str) -> Vec<String> {
     targets.sort();
     targets.dedup();
     let found = Arc::new(Mutex::new(Vec::new()));
-    let chunks: Vec<Vec<Ipv4Addr>> = targets.chunks(8).map(|c| c.to_vec()).collect();
+    let chunks: Vec<Vec<Ipv4Addr>> = targets.chunks(PORT_SCAN_HOSTS_PER_THREAD).map(|c| c.to_vec()).collect();
     let mut handles = Vec::new();
     for chunk in chunks {
         let found = found.clone();
         handles.push(std::thread::spawn(move || {
             for ip in chunk {
                 let addr = SocketAddr::new(IpAddr::V4(ip), port);
-                if TcpStream::connect_timeout(&addr, Duration::from_millis(350)).is_ok() {
+                if TcpStream::connect_timeout(&addr, Duration::from_millis(PORT_SCAN_CONNECT_TIMEOUT_MS)).is_ok() {
                     found.lock().push(format!("http://{ip}:{port}{path}"));
                 }
             }
         }));
     }
     for h in handles {
-        let _ = h.join();
+        // A scanning thread can only fail by panicking; its hosts are then just not found.
+        if h.join().is_err() {
+            log::warn!("a port-scan thread failed");
+        }
     }
     let v = found.lock().clone();
     v
@@ -215,9 +297,9 @@ pub fn probe(addr: &str) -> Result<Vec<Renderer>> {
     let loc = if a.starts_with("http://") || a.starts_with("https://") {
         a.to_string()
     } else if a.contains(':') {
-        format!("http://{a}/xml/device_description.xml")
+        format!("http://{a}{SONOS_DESCRIPTION_PATH}")
     } else {
-        format!("http://{a}:1400/xml/device_description.xml")
+        format!("http://{a}:{SONOS_PORT}{SONOS_DESCRIPTION_PATH}")
     };
     let r = describe(&loc).with_context(|| format!("no UPnP player answered at {loc}"))?;
     if r.is_sonos {
@@ -270,14 +352,14 @@ pub fn discover(wait: Duration, extra: &[String]) -> Vec<Renderer> {
     out.extend(
         devices.iter().filter(|r| r.udn.contains("group:")).filter(|r| !out.iter().any(|o| o.udn == r.udn)).cloned().collect::<Vec<_>>(),
     );
-    out.sort_by(|a, b| (!a.is_sonos, a.name.to_lowercase()).cmp(&(!b.is_sonos, b.name.to_lowercase())));
+    out.sort_by_key(|a| (!a.is_sonos, a.name.to_lowercase()));
     log::info!("network players: {}", out.iter().map(|r| r.label()).collect::<Vec<_>>().join(", "));
     out
 }
 
 fn describe(location: &str) -> Result<Renderer> {
     let base = url::Url::parse(location)?;
-    let xml = ureq::get(location).timeout(Duration::from_secs(3)).call()?.into_string()?;
+    let xml = crate::net::lan().get(location).timeout(Duration::from_secs(DESCRIBE_TIMEOUT_SECS)).call()?.into_string()?;
     let name = tag(&xml, "roomName").or_else(|| tag(&xml, "friendlyName")).map(unescape).unwrap_or_else(|| "Renderer".into());
     let model = tag(&xml, "modelName").map(unescape).unwrap_or_default();
     let manufacturer = tag(&xml, "manufacturer").unwrap_or("").to_string();
@@ -303,9 +385,11 @@ fn describe(location: &str) -> Result<Renderer> {
     }
     let ip: IpAddr = base.host_str().ok_or_else(|| anyhow!("no host"))?.parse()?;
     let is_sonos = manufacturer.to_lowercase().contains("sonos");
-    // Sonos S2 (app version 12+) plays 24-bit FLAC up to 48 kHz; S1 players
-    // (e.g. Connect, Connect:Amp on S1) only 16-bit. Unknown: assume 16-bit.
-    let s2 = tag(&xml, "displayVersion").and_then(|v| v.split('.').next()?.parse::<u32>().ok()).map(|m| m >= 12).unwrap_or(false);
+    // S1 players (Connect, Connect:Amp on S1) take only 16-bit. When the
+    // version can't be read, assume S1: a converted stream always plays.
+    let s2 = tag(&xml, "displayVersion")
+        .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
+        .is_some_and(|major| major >= SONOS_S2_FIRST_MAJOR_VERSION);
     Ok(Renderer {
         name,
         model,
@@ -315,15 +399,15 @@ fn describe(location: &str) -> Result<Renderer> {
         rendering: rc,
         is_sonos,
         group_rendering: grc,
-        max_bits: if !is_sonos || s2 { 24 } else { 16 },
-        max_rate: if is_sonos { 48_000 } else { 192_000 },
+        max_bits: if !is_sonos || s2 { HI_RES_BITS } else { CD_BITS },
+        max_rate: if is_sonos { SONOS_MAX_RATE_HZ } else { UPNP_MAX_RATE_HZ },
         location: location.to_string(),
     })
 }
 
 /// Sonos rooms and groups from ZoneGroupTopology, controlled via each group's coordinator.
 fn sonos_rooms(any: &Renderer) -> Result<Vec<Renderer>> {
-    let url = format!("http://{}:1400/ZoneGroupTopology/Control", any.ip);
+    let url = format!("http://{}:{SONOS_PORT}{SONOS_TOPOLOGY_PATH}", any.ip);
     let resp = soap(&url, ZGT, "GetZoneGroupState", &[])?;
     let state = unescape(tag(&resp, "ZoneGroupState").ok_or_else(|| anyhow!("no ZoneGroupState"))?);
     let mut out = Vec::new();
@@ -385,7 +469,7 @@ pub struct SonosRoom {
 
 impl SonosRoom {
     fn base(&self) -> String {
-        format!("http://{}:1400", self.ip)
+        format!("http://{}:{SONOS_PORT}", self.ip)
     }
 }
 
@@ -396,7 +480,7 @@ pub fn sonos_uuid(r: &Renderer) -> String {
 
 /// Every room in the household, with its group and volume.
 pub fn sonos_topology(any_ip: IpAddr) -> Result<Vec<SonosRoom>> {
-    let url = format!("http://{any_ip}:1400/ZoneGroupTopology/Control");
+    let url = format!("http://{any_ip}:{SONOS_PORT}{SONOS_TOPOLOGY_PATH}");
     let resp = soap(&url, ZGT, "GetZoneGroupState", &[])?;
     let state = unescape(tag(&resp, "ZoneGroupState").ok_or_else(|| anyhow!("no ZoneGroupState"))?);
     let mut rooms: Vec<SonosRoom> = Vec::new();
@@ -438,7 +522,7 @@ pub fn sonos_topology(any_ip: IpAddr) -> Result<Vec<SonosRoom>> {
     for (r, h) in rooms.iter_mut().zip(handles) {
         r.volume = h.join().ok().flatten();
     }
-    rooms.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    rooms.sort_by_key(|a| a.name.to_lowercase());
     Ok(rooms)
 }
 
@@ -461,12 +545,14 @@ pub fn sonos_leave(room: &SonosRoom) -> Result<()> {
     Ok(())
 }
 
+/// Set one Sonos room's own volume (0 to 100).
 pub fn sonos_set_room_volume(room: &SonosRoom, v: u8) -> Result<()> {
     let url = format!("{}/MediaRenderer/RenderingControl/Control", room.base());
     soap(&url, RC, "SetVolume", &[("InstanceID", "0".into()), ("Channel", "Master".into()), ("DesiredVolume", v.min(100).to_string())])?;
     Ok(())
 }
 
+/// Call a UPnP action and return the reply body.
 pub(crate) fn soap(url: &str, service: &str, action: &str, args: &[(&str, String)]) -> Result<String> {
     let mut body = String::new();
     for (k, v) in args {
@@ -475,8 +561,9 @@ pub(crate) fn soap(url: &str, service: &str, action: &str, args: &[(&str, String
     let env = format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:{action} xmlns:u=\"{service}\">{body}</u:{action}></s:Body></s:Envelope>"
     );
-    let r = ureq::post(url)
-        .timeout(Duration::from_secs(5))
+    let r = crate::net::lan()
+        .post(url)
+        .timeout(Duration::from_secs(SOAP_TIMEOUT_SECS))
         .set("Content-Type", "text/xml; charset=\"utf-8\"")
         .set("SOAPACTION", &format!("\"{service}#{action}\""))
         .send_string(&env);
@@ -488,20 +575,6 @@ pub(crate) fn soap(url: &str, service: &str, action: &str, args: &[(&str, String
             Err(anyhow!("{action} failed: HTTP {code}{upnp}"))
         }
         Err(e) => Err(e.into()),
-    }
-}
-
-fn hms(ms: u64) -> String {
-    let s = ms / 1000;
-    format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
-}
-
-fn parse_hms(s: &str) -> u64 {
-    let parts: Vec<f64> = s.split(':').filter_map(|p| p.parse().ok()).collect();
-    match parts.as_slice() {
-        [h, m, s] => ((h * 3600.0 + m * 60.0 + s) * 1000.0) as u64,
-        [m, s] => ((m * 60.0 + s) * 1000.0) as u64,
-        _ => 0,
     }
 }
 
@@ -538,6 +611,8 @@ fn mime(t: &Track) -> &'static str {
 }
 
 impl MediaServer {
+    /// Start serving on `port`, or any free port if it's taken, on all
+    /// interfaces so players on the LAN can connect.
     pub fn start(port: u16) -> Result<MediaServer> {
         let server = tiny_http::Server::http(("0.0.0.0", port))
             .or_else(|_| tiny_http::Server::http(("0.0.0.0", 0)))
@@ -573,56 +648,27 @@ fn serve(req: tiny_http::Request, tracks: &Mutex<HashMap<TrackId, (Track, Profil
     let id: TrackId =
         url.trim_start_matches("/t/").split('.').next().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("bad url {url}"))?;
     let Some((t, profile)) = tracks.lock().get(&id).cloned() else {
-        req.respond(tiny_http::Response::empty(404))?;
+        crate::net::respond_not_found(req)?;
         return Ok(());
     };
-    let hdr = |k: &str, v: &str| tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap();
+    let headers = |mime: &str| vec![crate::net::header("Content-Type", mime), crate::net::header("transferMode.dlna.org", "Streaming")];
     if native_ok(&t, profile) {
-        // Local file, SMB share or media server alike.
-        let mut f = crate::vfs::open(&t.path)?;
-        let len = f.len().ok_or_else(|| anyhow!("unknown length"))?;
-        let range = parse_range(req.headers(), len);
-        let mut headers = vec![hdr("Content-Type", mime(&t)), hdr("Accept-Ranges", "bytes"), hdr("transferMode.dlna.org", "Streaming")];
-        if let Some((a, b)) = range {
+        // The file as it is: local, on an SMB share or on a media server alike.
+        let f = crate::vfs::open(&t.path)?;
+        let len = f.len().ok_or_else(|| anyhow!("{}: unknown length", t.path.display()))?;
+        crate::net::respond_ranged(req, f, len, headers(mime(&t)), |f, a| {
             use std::io::Seek;
-            f.seek(std::io::SeekFrom::Start(a))?;
-            headers.push(hdr("Content-Range", &format!("bytes {a}-{b}/{len}")));
-            let n = b - a + 1;
-            req.respond(
-                tiny_http::Response::new(tiny_http::StatusCode(206), headers, f.take(n), Some(n as usize), None)
-                    .with_chunked_threshold(usize::MAX),
-            )?;
-        } else {
-            req.respond(
-                tiny_http::Response::new(tiny_http::StatusCode(200), headers, f, Some(len as usize), None)
-                    .with_chunked_threshold(usize::MAX),
-            )?;
-        }
+            f.seek(std::io::SeekFrom::Start(a)).map(|_| ())
+        })?;
         return Ok(());
     }
-    // Transcode to 16-bit WAV.
-    let mut stream = WavStream::new(&t)?;
-    let len = stream.total_len() as u64;
-    let range = parse_range(req.headers(), len);
-    let headers = vec![hdr("Content-Type", "audio/wav"), hdr("Accept-Ranges", "bytes"), hdr("transferMode.dlna.org", "Streaming")];
-    // Players seek within a WAV by asking for a byte range: start decoding at
-    // the matching time, so the player gets exactly the bytes it expects.
-    // (Without this a seek on the speaker could end the track.)
-    if let Some((a, b)) = range {
-        stream.start_at(a)?;
-        let n = b - a + 1;
-        let mut headers = headers;
-        headers.push(hdr("Content-Range", &format!("bytes {a}-{b}/{len}")));
-        req.respond(
-            tiny_http::Response::new(tiny_http::StatusCode(206), headers, stream.take(n), Some(n as usize), None)
-                .with_chunked_threshold(usize::MAX),
-        )?;
-        return Ok(());
-    }
-    // Sonos wants a Content-Length rather than chunked transfer.
-    req.respond(
-        tiny_http::Response::new(tiny_http::StatusCode(200), headers, stream, Some(len as usize), None).with_chunked_threshold(usize::MAX),
-    )?;
+    // Converted to 16-bit WAV. Players seek within a WAV by asking for a
+    // byte range: decoding starts at the matching time, so the player gets
+    // exactly the bytes it expects. (Without this a seek on the speaker could
+    // end the track.)
+    let stream = WavStream::new(&t)?;
+    let len = stream.total_len();
+    crate::net::respond_ranged(req, stream, len, headers("audio/wav"), |s, a| s.start_at(a).map_err(std::io::Error::other))?;
     Ok(())
 }
 
@@ -632,28 +678,6 @@ fn gcd(a: u64, b: u64) -> u64 {
     } else {
         gcd(b, a % b)
     }
-}
-
-/// A `Range: bytes=a-b` request header, clamped to the resource length.
-fn parse_range(headers: &[tiny_http::Header], len: u64) -> Option<(u64, u64)> {
-    let h = headers.iter().find(|h| h.field.equiv("Range"))?;
-    parse_range_value(h.value.as_str(), len)
-}
-
-fn parse_range_value(v: &str, len: u64) -> Option<(u64, u64)> {
-    let v = v.trim().strip_prefix("bytes=")?;
-    let (a, b) = v.split(',').next()?.split_once('-')?;
-    if len == 0 {
-        return None;
-    }
-    let (a, b) = if a.trim().is_empty() {
-        // Suffix form: the last N bytes.
-        let n: u64 = b.trim().parse().ok()?;
-        (len.saturating_sub(n), len - 1)
-    } else {
-        (a.trim().parse().ok()?, b.trim().parse().unwrap_or(len - 1).min(len - 1))
-    };
-    (a <= b && a < len).then_some((a, b))
 }
 
 /// Decodes a track into a 16-bit WAV byte stream (resampled to ≤48 kHz).
@@ -666,70 +690,83 @@ struct WavStream {
     pos: usize,
     data_len: u32,
     sent: u32,
-    rng: u32,
+    dither: crate::audio::dither::Tpdf,
+}
+
+/// The sample rate a WAV stream is sent at: as recorded up to Sonos's
+/// limit, otherwise the nearest rate of the same family.
+fn wav_rate(source_hz: u32) -> u32 {
+    if source_hz <= SONOS_MAX_RATE_HZ {
+        source_hz
+    } else if source_hz.is_multiple_of(RATE_FAMILY_44K_HZ) {
+        RATE_FAMILY_44K_HZ
+    } else {
+        RATE_FAMILY_48K_HZ
+    }
+}
+
+/// A canonical 44-byte header for 16-bit PCM.
+fn wav_header(rate_hz: u32, channels: u16, data_len: u32) -> Vec<u8> {
+    let block_align = channels * WAV_BYTES_PER_SAMPLE;
+    let mut h = Vec::with_capacity(WAV_HEADER_BYTES as usize);
+    h.extend_from_slice(b"RIFF");
+    h.extend_from_slice(&(WAV_HEADER_BYTES as u32 - RIFF_CHUNK_HEADER_BYTES + data_len).to_le_bytes());
+    h.extend_from_slice(b"WAVEfmt ");
+    h.extend_from_slice(&WAV_FMT_CHUNK_BYTES.to_le_bytes());
+    h.extend_from_slice(&WAV_FORMAT_PCM.to_le_bytes());
+    h.extend_from_slice(&channels.to_le_bytes());
+    h.extend_from_slice(&rate_hz.to_le_bytes());
+    h.extend_from_slice(&(rate_hz * u32::from(block_align)).to_le_bytes());
+    h.extend_from_slice(&block_align.to_le_bytes());
+    h.extend_from_slice(&WAV_BITS.to_le_bytes());
+    h.extend_from_slice(b"data");
+    h.extend_from_slice(&data_len.to_le_bytes());
+    h
 }
 
 impl WavStream {
     fn new(t: &Track) -> Result<WavStream> {
         let dec = Decoder::open(&t.path, t.start_ms, t.end_ms).context("open for streaming")?;
         let spec = dec.spec();
-        let out_rate = if spec.rate <= 48_000 {
-            spec.rate
-        } else if spec.rate % 44_100 == 0 {
-            44_100
-        } else {
-            48_000
-        };
-        let ch = spec.channels.min(2).max(1);
+        let out_rate = wav_rate(spec.rate);
+        // Mono stays mono; anything wider is sent as stereo (players take two channels).
+        let ch = spec.channels.clamp(1, 2);
         let resampler =
             if out_rate != spec.rate { Some(crate::audio::resample::Resampler::new(spec.rate, out_rate, ch as usize)?) } else { None };
-        let frames = dec.duration_ms().unwrap_or(t.duration_ms) * out_rate as u64 / 1000;
-        let data_len = (frames * ch as u64 * 2).min(u32::MAX as u64 - 64) as u32;
-        let mut h = Vec::with_capacity(44);
-        h.extend_from_slice(b"RIFF");
-        h.extend_from_slice(&(36 + data_len).to_le_bytes());
-        h.extend_from_slice(b"WAVEfmt ");
-        h.extend_from_slice(&16u32.to_le_bytes());
-        h.extend_from_slice(&1u16.to_le_bytes());
-        h.extend_from_slice(&ch.to_le_bytes());
-        h.extend_from_slice(&out_rate.to_le_bytes());
-        h.extend_from_slice(&(out_rate * ch as u32 * 2).to_le_bytes());
-        h.extend_from_slice(&(ch * 2).to_le_bytes());
-        h.extend_from_slice(&16u16.to_le_bytes());
-        h.extend_from_slice(b"data");
-        h.extend_from_slice(&data_len.to_le_bytes());
+        let frames = crate::audio::ms_to_frames(dec.duration_ms().unwrap_or(t.duration_ms), out_rate);
+        let data_len = (frames * u64::from(ch * WAV_BYTES_PER_SAMPLE)).min(WAV_MAX_DATA_BYTES) as u32;
         Ok(WavStream {
             dec,
             resampler,
-            out_spec: StreamSpec { rate: out_rate, channels: ch, bits: 16 },
-            header: h,
+            out_spec: StreamSpec { rate: out_rate, channels: ch, bits: u32::from(WAV_BITS) },
+            header: wav_header(out_rate, ch, data_len),
             buf: Vec::new(),
             pos: 0,
             data_len,
             sent: 0,
-            rng: 0xC0FFEE,
+            dither: crate::audio::dither::Tpdf::default(),
         })
     }
 
-    fn total_len(&self) -> usize {
-        44 + self.data_len as usize
+    fn total_len(&self) -> u64 {
+        WAV_HEADER_BYTES + u64::from(self.data_len)
     }
 
     /// Start the stream at byte `a` of the WAV file (header included).
     fn start_at(&mut self, a: u64) -> Result<()> {
-        if a < 44 {
+        if a < WAV_HEADER_BYTES {
             self.header.drain(..a as usize);
             return Ok(());
         }
         self.header.clear();
-        let frame_bytes = self.out_spec.channels as u64 * 2;
-        let data_off = (a - 44).min(self.data_len as u64);
+        let frame_bytes = u64::from(self.out_spec.channels * WAV_BYTES_PER_SAMPLE);
+        let data_off = (a - WAV_HEADER_BYTES).min(u64::from(self.data_len));
         let frame = data_off / frame_bytes;
         // Seek to a millisecond that falls exactly on a sample (every 10 ms at
         // 44.1 kHz), so every decoder lands on the same frame.
-        let rate = self.out_spec.rate.max(1) as u64;
-        let step = 1000 / gcd(rate, 1000);
-        let ms = frame * 1000 / rate / step * step;
+        let rate = u64::from(self.out_spec.rate.max(1));
+        let step = crate::util::MS_PER_SEC / gcd(rate, crate::util::MS_PER_SEC);
+        let ms = crate::audio::frames_to_ms(frame, self.out_spec.rate) / step * step;
         self.dec.seek_ms(ms)?;
         if let Some(r) = self.resampler.as_mut() {
             r.reset();
@@ -740,7 +777,7 @@ impl WavStream {
         // The decoder seeks to whole milliseconds: drop the frames between
         // that and the exact frame asked for, plus any part of a frame, so the
         // bytes line up exactly with the full stream.
-        let extra_frames = frame - ms * rate / 1000;
+        let extra_frames = frame - crate::audio::ms_to_frames(ms, self.out_spec.rate);
         let mut skip = (extra_frames * frame_bytes + data_off % frame_bytes) as usize;
         while skip > 0 {
             if !self.refill().map_err(|e| anyhow!(e))? {
@@ -764,14 +801,7 @@ impl WavStream {
         self.buf.clear();
         self.pos = 0;
         for s in v {
-            // TPDF dither to 16 bit.
-            let mut x = self.rng;
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            self.rng = x;
-            let d = ((x & 0xFFFF) as i64 - ((x >> 16) & 0xFFFF) as i64) as i64;
-            let q = ((s as i64 + d) >> 16).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+            let q = self.dither.quantise_i16(s);
             self.buf.extend_from_slice(&q.to_le_bytes());
         }
         Ok(true)
@@ -809,9 +839,45 @@ impl Read for WavStream {
 // ---------------------------------------------------------------------------
 // Control
 
+/// A UPnP player's transport state (AVTransport `CurrentTransportState`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TransportState {
+    Playing,
+    /// Buffering or changing track; treated as playing.
+    Transitioning,
+    Paused,
+    Stopped,
+    /// Anything else (NO_MEDIA_PRESENT, vendor states) or no answer yet.
+    #[default]
+    Unknown,
+}
+
+impl TransportState {
+    /// Parse the state names from the UPnP AVTransport specification.
+    pub fn parse(s: &str) -> TransportState {
+        match s {
+            "PLAYING" => TransportState::Playing,
+            "TRANSITIONING" => TransportState::Transitioning,
+            "PAUSED_PLAYBACK" => TransportState::Paused,
+            "STOPPED" => TransportState::Stopped,
+            _ => TransportState::Unknown,
+        }
+    }
+
+    /// Playing, or about to be: the play button should show "pause".
+    pub fn is_playing(self) -> bool {
+        matches!(self, TransportState::Playing | TransportState::Transitioning)
+    }
+
+    /// Has a track loaded, playing or paused.
+    pub fn is_active(self) -> bool {
+        self.is_playing() || self == TransportState::Paused
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RemoteStatus {
-    pub state: String,
+    pub state: TransportState,
     pub position_ms: u64,
     pub duration_ms: u64,
     /// The Orpheus track the player is on, from its stream URL. Players move on
@@ -835,7 +901,9 @@ pub struct RendererSession {
 
 fn local_ip_towards(ip: IpAddr) -> Result<IpAddr> {
     let s = UdpSocket::bind("0.0.0.0:0")?;
-    s.connect(SocketAddr::new(ip, 1900))?;
+    // Connecting a UDP socket sends nothing; it just picks the route (and so
+    // our address) towards the player.
+    s.connect(SocketAddr::new(ip, SSDP_PORT))?;
     Ok(s.local_addr()?.ip())
 }
 
@@ -850,12 +918,13 @@ fn didl(t: &Track, url: &str, mime: &str, art: Option<&str>) -> String {
         escape(t.display_artist()),
         escape(&t.album),
         proto,
-        hms(t.duration_ms),
+        crate::util::format_hms_ms(t.duration_ms),
         escape(url)
     )
 }
 
 impl RendererSession {
+    /// Start controlling a player, learning our LAN address on the way.
     pub fn new(renderer: Renderer) -> Result<RendererSession> {
         let local_ip = local_ip_towards(renderer.ip)?;
         Ok(RendererSession { renderer, local_ip })
@@ -865,9 +934,14 @@ impl RendererSession {
         Profile { max_bits: self.renderer.max_bits, max_rate: self.renderer.max_rate }
     }
 
+    /// Publish the track on the streaming server and tell the player to play it.
     pub fn play(&self, server: &MediaServer, t: &Track) -> Result<()> {
         let (url, mime) = server.publish(t, self.local_ip, self.profile());
-        let _ = soap(&self.renderer.avtransport, AVT, "Stop", &[("InstanceID", "0".into())]);
+        // Some players refuse a new URI while playing. Stopping first is a
+        // courtesy; one that's already stopped may answer with an error.
+        if let Err(e) = soap(&self.renderer.avtransport, AVT, "Stop", &[("InstanceID", "0".into())]) {
+            log::debug!("{}: stop before play: {e:#}", self.renderer.name);
+        }
         soap(
             &self.renderer.avtransport,
             AVT,
@@ -902,40 +976,41 @@ impl RendererSession {
         soap(&self.renderer.avtransport, AVT, "Stop", &[("InstanceID", "0".into())]).map(|_| ())
     }
 
+    /// Seek within the current track.
     pub fn seek(&self, ms: u64) -> Result<()> {
-        soap(&self.renderer.avtransport, AVT, "Seek", &[("InstanceID", "0".into()), ("Unit", "REL_TIME".into()), ("Target", hms(ms))])
-            .map(|_| ())
-    }
-
-    pub fn set_volume(&self, v: f32) -> Result<()> {
-        let level = ((v.clamp(0.0, 1.0) * 100.0).round() as u32).to_string();
-        if let Some(g) = &self.renderer.group_rendering {
-            // Sonos: set the whole room/group, as the Sonos app does.
-            if soap(g, GRC, "SetGroupVolume", &[("InstanceID", "0".into()), ("DesiredVolume", level.clone())]).is_ok() {
-                return Ok(());
-            }
-        }
-        let rc = self.renderer.rendering.as_ref().ok_or_else(|| anyhow!("renderer has no volume control"))?;
         soap(
-            rc,
-            RC,
-            "SetVolume",
-            &[
-                ("InstanceID", "0".into()),
-                ("Channel", "Master".into()),
-                ("DesiredVolume", ((v.clamp(0.0, 1.0) * 100.0).round() as u32).to_string()),
-            ],
+            &self.renderer.avtransport,
+            AVT,
+            "Seek",
+            &[("InstanceID", "0".into()), ("Unit", "REL_TIME".into()), ("Target", crate::util::format_hms_ms(ms))],
         )
         .map(|_| ())
     }
 
+    /// Set the volume (0..1); for a Sonos group, the whole group's volume.
+    pub fn set_volume(&self, v: f32) -> Result<()> {
+        let level = upnp_volume(v);
+        if let Some(g) = &self.renderer.group_rendering {
+            // Sonos: set the whole room/group, as the Sonos app does; a player
+            // without group volume falls back to its own.
+            match soap(g, GRC, "SetGroupVolume", &[("InstanceID", "0".into()), ("DesiredVolume", level.clone())]) {
+                Ok(_) => return Ok(()),
+                Err(e) => log::debug!("group volume: {e:#}; setting the room's own"),
+            }
+        }
+        let rc = self.renderer.rendering.as_ref().ok_or_else(|| anyhow!("renderer has no volume control"))?;
+        soap(rc, RC, "SetVolume", &[("InstanceID", "0".into()), ("Channel", "Master".into()), ("DesiredVolume", level)]).map(|_| ())
+    }
+
+    /// Ask where the player is (and its volume, if asked: that's an extra request).
     pub fn status(&self, with_volume: bool) -> Result<RemoteStatus> {
         let p = soap(&self.renderer.avtransport, AVT, "GetPositionInfo", &[("InstanceID", "0".into())])?;
         let s = soap(&self.renderer.avtransport, AVT, "GetTransportInfo", &[("InstanceID", "0".into())])?;
         Ok(RemoteStatus {
-            state: tag(&s, "CurrentTransportState").unwrap_or("UNKNOWN").to_string(),
-            position_ms: tag(&p, "RelTime").map(parse_hms).unwrap_or(0),
-            duration_ms: tag(&p, "TrackDuration").map(parse_hms).unwrap_or(0),
+            state: tag(&s, "CurrentTransportState").map(TransportState::parse).unwrap_or_default(),
+            // Unknown times read as 0: the UI shows 0:00 rather than guessing.
+            position_ms: tag(&p, "RelTime").and_then(crate::util::parse_hms_ms).unwrap_or(0),
+            duration_ms: tag(&p, "TrackDuration").and_then(crate::util::parse_hms_ms).unwrap_or(0),
             track_id: tag(&p, "TrackURI").and_then(track_id_from_uri),
             volume: if with_volume { self.volume().ok() } else { None },
         })
@@ -944,17 +1019,25 @@ impl RendererSession {
     /// The room or group volume, 0..1.
     pub fn volume(&self) -> Result<f32> {
         if let Some(g) = &self.renderer.group_rendering {
-            if let Ok(x) = soap(g, GRC, "GetGroupVolume", &[("InstanceID", "0".into())]) {
-                if let Some(v) = tag(&x, "CurrentVolume").and_then(|v| v.trim().parse::<f32>().ok()) {
-                    return Ok(v / 100.0);
+            match soap(g, GRC, "GetGroupVolume", &[("InstanceID", "0".into())]) {
+                Ok(x) => {
+                    if let Some(v) = tag(&x, "CurrentVolume").and_then(|v| v.trim().parse::<f32>().ok()) {
+                        return Ok(v / UPNP_VOLUME_MAX);
+                    }
                 }
+                Err(e) => log::debug!("group volume: {e:#}; reading the room's own"),
             }
         }
         let rc = self.renderer.rendering.as_ref().ok_or_else(|| anyhow!("renderer has no volume control"))?;
         let x = soap(rc, RC, "GetVolume", &[("InstanceID", "0".into()), ("Channel", "Master".into())])?;
         let v = tag(&x, "CurrentVolume").and_then(|v| v.trim().parse::<f32>().ok()).ok_or_else(|| anyhow!("no volume in reply"))?;
-        Ok(v / 100.0)
+        Ok(v / UPNP_VOLUME_MAX)
     }
+}
+
+/// A 0..1 volume as UPnP's whole-number 0..100.
+fn upnp_volume(v: f32) -> String {
+    ((v.clamp(0.0, 1.0) * UPNP_VOLUME_MAX).round() as u32).to_string()
 }
 
 #[cfg(test)]
@@ -962,13 +1045,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn byte_ranges() {
-        assert_eq!(parse_range_value("bytes=0-", 1000), Some((0, 999)));
-        assert_eq!(parse_range_value("bytes=500-599", 1000), Some((500, 599)));
-        assert_eq!(parse_range_value("bytes=900-5000", 1000), Some((900, 999)));
-        assert_eq!(parse_range_value("bytes=-100", 1000), Some((900, 999)));
-        assert_eq!(parse_range_value("bytes=2000-", 1000), None);
-        assert_eq!(parse_range_value("items=0-1", 1000), None);
+    fn transport_states_parse() {
+        assert_eq!(TransportState::parse("PLAYING"), TransportState::Playing);
+        assert_eq!(TransportState::parse("PAUSED_PLAYBACK"), TransportState::Paused);
+        assert_eq!(TransportState::parse("NO_MEDIA_PRESENT"), TransportState::Unknown);
+        assert!(TransportState::Transitioning.is_playing());
+        assert!(TransportState::Paused.is_active() && !TransportState::Paused.is_playing());
+        assert!(!TransportState::Stopped.is_active());
     }
 
     #[test]
@@ -979,9 +1062,14 @@ mod tests {
 
     #[test]
     fn time_formats() {
-        assert_eq!(hms(3_723_000), "1:02:03");
-        assert_eq!(parse_hms("0:03:45"), 225_000);
-        assert_eq!(parse_hms("0:00:01.500"), 1_500);
+        assert_eq!(crate::util::format_hms_ms(3_723_000), "1:02:03");
+        assert_eq!(upnp_volume(0.355), "36");
+        assert_eq!(wav_rate(96_000), 48_000);
+        assert_eq!(wav_rate(88_200), 44_100);
+        assert_eq!(wav_rate(44_100), 44_100);
+        let h = wav_header(44_100, 2, 1000);
+        assert_eq!(h.len() as u64, WAV_HEADER_BYTES);
+        assert_eq!(u32::from_le_bytes([h[4], h[5], h[6], h[7]]), 1036, "RIFF size = 36 + data");
     }
 
     #[test]

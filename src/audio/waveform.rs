@@ -2,12 +2,28 @@
 // Copyright (C) 2026 The Orpheus contributors
 
 //! Waveform overview for the seek bar, cached on disk.
+//!
+//! A track is reduced once to `BUCKETS` (min, max) pairs of its mono mix,
+//! stored as little-endian f32 pairs; drawing then only scales those.
 
+use crate::config::Cache;
 use crate::model::Track;
-use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
+/// Points across the whole track: more than any seek bar is wide.
 pub const BUCKETS: usize = 1200;
+/// Two f32 values (min, max) per point in the cache file.
+const BYTES_PER_POINT: usize = 8;
+/// Audio frames gathered into each first-pass point before reducing.
+const FRAMES_PER_POINT: usize = 256;
+
+/// Drawing: tracks are scaled to their own peak (so quiet ones fill the bar)
+/// but never by more than 1 / MIN_PEAK, so near-silence stays flat.
+const MIN_PEAK: f32 = 0.02;
+/// Fraction of the half-height the loudest point reaches.
+const HEADROOM: f32 = 0.96;
+/// Below 1, quiet passages are lifted so they stay visible.
+const LOUDNESS_CURVE: f32 = 0.7;
 
 /// Per-bucket (min, max) of the mono mix, in -1..1.
 #[derive(Clone, Debug)]
@@ -15,41 +31,44 @@ pub struct Waveform {
     pub peaks: Vec<(f32, f32)>,
 }
 
+/// The cache is keyed on everything that changes the picture: the file, the
+/// part of it (CUE tracks) and its modification time.
 fn cache_path(t: &Track) -> PathBuf {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    t.path.hash(&mut h);
-    t.start_ms.hash(&mut h);
-    t.end_ms.hash(&mut h);
-    t.mtime.hash(&mut h);
-    crate::config::cache_dir().join("waveforms").join(format!("{:016x}.wf", h.finish()))
+    crate::config::cache_file(Cache::Waveforms, (&t.path, t.start_ms, t.end_ms, t.mtime), "wf")
 }
 
+fn to_bytes(wf: &Waveform) -> Vec<u8> {
+    wf.peaks.iter().flat_map(|(lo, hi)| lo.to_le_bytes().into_iter().chain(hi.to_le_bytes())).collect()
+}
+
+/// `None` unless the bytes are a complete cache file.
+fn from_bytes(bytes: &[u8]) -> Option<Waveform> {
+    if bytes.len() != BUCKETS * BYTES_PER_POINT {
+        return None;
+    }
+    let f = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    Some(Waveform { peaks: bytes.chunks_exact(BYTES_PER_POINT).map(|c| (f(&c[..4]), f(&c[4..]))).collect() })
+}
+
+/// The cached waveform for a track, computing (and caching) it if needed.
 pub fn load_or_compute(t: &Track) -> anyhow::Result<Waveform> {
     let p = cache_path(t);
-    if let Ok(bytes) = std::fs::read(&p) {
-        if bytes.len() == BUCKETS * 8 {
-            let peaks = bytes
-                .chunks_exact(8)
-                .map(|c| (f32::from_le_bytes(c[0..4].try_into().unwrap()), f32::from_le_bytes(c[4..8].try_into().unwrap())))
-                .collect();
-            return Ok(Waveform { peaks });
-        }
+    if let Some(wf) = std::fs::read(&p).ok().as_deref().and_then(from_bytes) {
+        return Ok(wf);
     }
     let wf = compute(t)?;
-    let _ = std::fs::create_dir_all(p.parent().unwrap());
-    let mut bytes = Vec::with_capacity(BUCKETS * 8);
-    for (a, b) in &wf.peaks {
-        bytes.extend_from_slice(&a.to_le_bytes());
-        bytes.extend_from_slice(&b.to_le_bytes());
+    // A cache that can't be written just means computing it again next time.
+    if let Err(e) = std::fs::write(&p, to_bytes(&wf)) {
+        log::warn!("caching waveform in {}: {e}", p.display());
     }
-    let _ = std::fs::write(p, bytes);
     Ok(wf)
 }
 
+/// Decode the whole track and reduce it to the waveform's peaks.
 pub fn compute(t: &Track) -> anyhow::Result<Waveform> {
     let mut mins = Vec::new();
     let mut maxs = Vec::new();
-    // Gather at a fixed resolution first (256 frames per point), then reduce.
+    // Gather at a fixed resolution first, then reduce to BUCKETS points.
     let mut acc = (f32::MAX, f32::MIN, 0usize);
     super::decoder::for_each_f32(&t.path, t.start_ms, t.end_ms, |spec, block| {
         let ch = spec.channels.max(1) as usize;
@@ -58,7 +77,7 @@ pub fn compute(t: &Track) -> anyhow::Result<Waveform> {
             acc.0 = acc.0.min(m);
             acc.1 = acc.1.max(m);
             acc.2 += 1;
-            if acc.2 == 256 {
+            if acc.2 == FRAMES_PER_POINT {
                 mins.push(acc.0);
                 maxs.push(acc.1);
                 acc = (f32::MAX, f32::MIN, 0);
@@ -101,11 +120,11 @@ pub fn render(wf: &Waveform, w: usize, h: usize, rgba: [u8; 4]) -> Vec<u8> {
     let mid = h as f32 / 2.0;
     // Scale each track to its own loudest point, so quiet recordings still
     // fill the bar, then compress gently so quiet passages remain visible.
-    let peak = wf.peaks.iter().map(|&(l, u)| l.abs().max(u.abs())).fold(0.0f32, f32::max).max(0.02);
-    let gain = 0.96 / peak;
+    let peak = wf.peaks.iter().map(|&(l, u)| l.abs().max(u.abs())).fold(0.0f32, f32::max).max(MIN_PEAK);
+    let gain = HEADROOM / peak;
     let shape = |v: f32| {
         let v = (v * gain).clamp(-1.0, 1.0);
-        v.signum() * v.abs().powf(0.7)
+        v.signum() * v.abs().powf(LOUDNESS_CURVE)
     };
     let put = |img: &mut Vec<u8>, x: usize, y: usize, a: f32| {
         let o = (y * w + x) * 4;
