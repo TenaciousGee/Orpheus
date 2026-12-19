@@ -261,9 +261,7 @@ Settings live in `~/.config/orpheus/settings.toml`, the library in
 * Songs inside CUE sheets take their names from the .cue file, so the tag editor skips them.
 * Songs on media servers and network shares can't be tag-edited from Orpheus (edit them on the
   server, or where the files live).
-* Media server support has been tested against emulated Plex-style (browse only) and
-  MiniDLNA-style (with search) servers, and SMB against a real Samba share with a password; not
-  yet against a real Plex Media Server.
+* Media server support has been tested against local Plex Media Server (browse only) and SMB against a real Samba share with a password.
 
 ## Online services
 
