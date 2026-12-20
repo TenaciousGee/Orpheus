@@ -38,6 +38,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.1.0" date="2026-12-19">
+      <url type="details">https://github.com/TenaciousGee/Orpheus/releases/tag/v1.1.0</url>
+      <description>
+        <p>Passwords for network shares are now kept in your desktop keyring (GNOME Keyring,
+        KWallet or KeePassXC), or in a private file when there is no keyring.</p>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-12-18">
       <url type="details">https://github.com/TenaciousGee/Orpheus/releases/tag/v1.0.0</url>
       <description>

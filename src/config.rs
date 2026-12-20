@@ -270,53 +270,6 @@ impl NetSource {
     }
 }
 
-fn credentials_path() -> PathBuf {
-    dirs().config_dir().join(CREDENTIALS_FILE)
-}
-
-/// The saved password for a network share.
-pub fn password(root: &str) -> String {
-    std::fs::read_to_string(credentials_path())
-        .ok()
-        .and_then(|t| toml::from_str::<std::collections::BTreeMap<String, String>>(&t).ok())
-        .and_then(|m| m.get(root).cloned())
-        .unwrap_or_default()
-}
-
-/// Save (or, with an empty password, forget) a share's password. The file is
-/// readable by the user only.
-pub fn set_password(root: &str, pw: &str) {
-    let p = credentials_path();
-    let mut m: std::collections::BTreeMap<String, String> =
-        std::fs::read_to_string(&p).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default();
-    if pw.is_empty() {
-        m.remove(root);
-    } else {
-        m.insert(root.to_string(), pw.to_string());
-    }
-    if let Some(d) = p.parent() {
-        ensure_dir(d);
-    }
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let text = toml::to_string(&m).unwrap_or_default();
-    let r = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(OWNER_ONLY_MODE)
-        .open(&p)
-        .and_then(|mut f| f.write_all(text.as_bytes()));
-    if let Err(e) = r {
-        log::warn!("saving share password: {e}");
-    }
-    // Tighten a file created before this existed.
-    use std::os::unix::fs::PermissionsExt;
-    if let Err(e) = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(OWNER_ONLY_MODE)) {
-        log::warn!("restricting {}: {e}", p.display());
-    }
-}
-
 /// What an output selector button plays through. Stored in settings as
 /// "local", "network" or "" (the names earlier versions wrote).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -398,18 +351,13 @@ impl Default for Settings {
 
 /// Settings, in the config folder.
 pub const SETTINGS_FILE: &str = "settings.toml";
-/// Network share passwords, in the config folder, readable by the user only.
-pub const CREDENTIALS_FILE: &str = "credentials.toml";
-/// The music library, in the data folder.
-/// Unix permissions for files holding passwords: readable by the owner only.
-const OWNER_ONLY_MODE: u32 = 0o600;
-
 /// Limits applied to values typed into Settings (the sliders and spin
 /// boxes in ui/settings.slint use the same ranges).
 pub const BUFFER_MS_RANGE: (i32, i32) = (100, 4_000);
 pub const SPECTRUM_BANDS_RANGE: (i32, i32) = (12, 128);
 pub const RESCAN_MINUTES_RANGE: (i32, i32) = (0, 24 * 60);
 
+/// The music library, in the data folder.
 pub const LIBRARY_DB_FILE: &str = "library.db";
 /// The play queue between sessions, in the data folder.
 pub const QUEUE_FILE: &str = "queue.json";

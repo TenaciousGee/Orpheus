@@ -396,6 +396,22 @@ pub fn source_unreadable(e: impl Display) -> String {
     format!("Couldn't read its music: {e}")
 }
 
+/// Shown on the Network page, under the shares.
+pub fn password_store_note(store: crate::credentials::Store) -> &'static str {
+    match store {
+        crate::credentials::Store::Keyring => "Share passwords are kept in your desktop keyring.",
+        crate::credentials::Store::File => "No desktop keyring was found, so share passwords are kept in a file only you can read.",
+    }
+}
+
+pub fn password_in_file_instead(share: &str, why: &str) -> String {
+    format!("The password for {share} was saved in a private file instead of the keyring ({why})")
+}
+
+pub fn password_not_saved(share: &str, e: impl Display) -> String {
+    format!("Couldn't save the password for {share}: {e}. You'll be asked for it again next time.")
+}
+
 pub fn connecting_to(server: &str) -> String {
     format!("Connecting to {server}\u{2026}")
 }

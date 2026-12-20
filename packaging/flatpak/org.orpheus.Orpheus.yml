@@ -40,6 +40,9 @@ finish-args:
   # Desktop media controls (MPRIS: KDE, GNOME, media keys, KDE Connect)
   - --own-name=org.mpris.MediaPlayer2.orpheus
 
+  # Share passwords in the desktop keyring (GNOME Keyring, KWallet, KeePassXC)
+  - --talk-name=org.freedesktop.secrets
+
 cleanup:
   - /include
   - /lib/pkgconfig

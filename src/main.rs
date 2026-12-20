@@ -6,6 +6,7 @@
 mod app;
 mod audio;
 mod config;
+mod credentials;
 mod cue;
 #[cfg(test)]
 mod integration_tests;

@@ -1123,6 +1123,8 @@ export component AppWindow inherits Window {
     in-out property <bool> badges-library: true;
     in-out property <bool> badges-queue: true;
     in property <string> share-status;
+    // Where share passwords are kept (keyring or file); set from Rust.
+    in property <string> password-note;
     in property <[string]> routes;
     in-out property <int> route-index;
     in property <[string]> out-devices;
@@ -2661,7 +2663,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text {
-                            text: "Share passwords are kept in a file only you can read. Songs on servers and shares that can't be reached are hidden until they're back; ratings, play counts and playlists are kept.";
+                            text: (root.password-note == "" ? "" : root.password-note + " ") + "Songs on servers and shares that can't be reached are hidden until they're back; ratings, play counts and playlists are kept.";
                             color: Theme.text-faint;
                             font-size: 11px;
                             wrap: word-wrap;

@@ -39,12 +39,17 @@ pub fn normalise_share(input: &str) -> Option<String> {
 }
 
 impl App {
-    /// Make the sources' badges and share sign-ins known to the rest of the app.
+    /// Make the sources' badges and share sign-ins known to the rest of the
+    /// app. Passwords come from the keyring, which may need unlocking, so
+    /// they're loaded on a worker thread (which also reports where they're kept).
     pub(super) fn init_sources(&self) {
         crate::library::sources::set(&self.settings.network_sources);
-        for s in self.settings.network_sources.iter().filter(|s| s.is_share()) {
-            smb::set_credentials(&s.root, &s.user, &crate::config::password(&s.root), &s.workgroup);
-        }
+        let shares = share_sources(&self.settings.network_sources);
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            load_share_sign_ins(&shares);
+            crate::util::send_or_drop(&tx, Bg::PasswordStore(crate::credentials::store_in_use()));
+        });
     }
 
     fn status_detail(&self, root: &str, fallback: &str) -> (String, bool) {
@@ -189,7 +194,8 @@ impl App {
                 let Some(i) = self.settings.network_sources.iter().position(|s| s.root == root) else { return };
                 let s = self.settings.network_sources.remove(i);
                 if s.is_share() {
-                    crate::config::set_password(&s.root, "");
+                    let root = s.root.clone();
+                    std::thread::spawn(move || crate::credentials::forget(&root));
                 } else if !self.media_servers.iter().any(|m| m.root() == s.root) {
                     // Keep it listed, so it can be added back with one click.
                     self.media_servers.push(MediaServerInfo {
@@ -296,11 +302,30 @@ impl App {
         });
     }
 
+    /// Keep a new share's password: usable at once, stored (keyring or
+    /// file) in the background. The user hears about it only if the keyring
+    /// is there but refused, or if it couldn't be saved at all.
+    fn save_share_password(&self, src: &NetSource, pw: String) {
+        crate::credentials::remember(&src.root, &pw);
+        let (root, tx) = (src.root.clone(), self.bg_tx.clone());
+        std::thread::spawn(move || {
+            use crate::credentials::Saved;
+            match crate::credentials::save(&root, &pw) {
+                Ok(Saved::InKeyring | Saved::InFile | Saved::NotNeeded) => {}
+                Ok(Saved::InFileInstead(why)) => crate::util::send_or_drop(&tx, Bg::Toast(copy::password_in_file_instead(&root, &why))),
+                Err(e) => {
+                    log::warn!("saving the password for {root}: {e:#}");
+                    crate::util::send_or_drop(&tx, Bg::Toast(copy::password_not_saved(&root, format!("{e:#}"))));
+                }
+            }
+        });
+    }
+
     pub(super) fn on_share_checked(&mut self, r: Result<(NetSource, String, usize), String>) {
         self.ui.set_share_checking(false);
         match r {
             Ok((src, pw, _)) => {
-                crate::config::set_password(&src.root, &pw);
+                self.save_share_password(&src, pw);
                 let name = src.root.clone();
                 self.settings.network_sources.push(src);
                 self.init_sources();
@@ -332,6 +357,20 @@ impl App {
         }
         self.source_status.insert(root, r);
         self.push_net();
+    }
+}
+
+/// The SMB shares among the network sources.
+pub(super) fn share_sources(sources: &[NetSource]) -> Vec<NetSource> {
+    sources.iter().filter(|s| s.is_share()).cloned().collect()
+}
+
+/// Give the SMB layer each share's sign-in. Blocks on the keyring (which may
+/// ask the user to unlock it), so call it from a worker thread.
+pub(super) fn load_share_sign_ins(shares: &[NetSource]) {
+    for s in shares {
+        let password = crate::credentials::password(&s.root).unwrap_or_default();
+        smb::set_credentials(&s.root, &s.user, &password, &s.workgroup);
     }
 }
 

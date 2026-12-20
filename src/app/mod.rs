@@ -65,6 +65,8 @@ enum Bg {
     Progress(String, f32),
     Done(String),
     SystemDark(bool),
+    /// Where share passwords are being kept (found at start-up).
+    PasswordStore(crate::credentials::Store),
     /// Media servers found on the network.
     MediaServers(Vec<crate::online::dlna::MediaServerInfo>),
     /// A server added by address.
@@ -1191,6 +1193,7 @@ impl App {
                 self.render_waveform();
             }
             Bg::SystemDark(d) => self.on_system_dark(d),
+            Bg::PasswordStore(store) => self.ui.set_password_note(ss(copy::password_store_note(store))),
             Bg::MediaServers(v) => self.on_media_servers(v),
             Bg::ServerProbed(r) => self.on_server_probed(r),
             Bg::ShareChecked(r) => self.on_share_checked(r),
@@ -1795,12 +1798,16 @@ impl App {
         self.ui.set_busy(!self.scan_quiet);
         // Folders and SMB shares are scanned alike; media servers are read after.
         let mut roots = self.settings.library_roots.clone();
-        let shares: Vec<String> = self.settings.network_sources.iter().filter(|s| s.is_share()).map(|s| s.root.clone()).collect();
+        let share_sources = sources::share_sources(&self.settings.network_sources);
+        let shares: Vec<String> = share_sources.iter().map(|s| s.root.clone()).collect();
         roots.extend(shares.iter().map(PathBuf::from));
         let servers: Vec<NetSource> = self.settings.network_sources.iter().filter(|s| !s.is_share()).cloned().collect();
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             let r = Library::open_default().and_then(|mut lib| {
+                // The sign-ins may still be loading from the keyring; this
+                // waits for them (and finds them cached if they're done).
+                sources::load_share_sign_ins(&share_sources);
                 let reachable = reachable_shares(&shares, &tx);
                 let mut last = Instant::now();
                 let mut added = crate::library::scan::scan(&mut lib, &roots, |p| {
