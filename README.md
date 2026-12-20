@@ -1,5 +1,8 @@
 # Orpheus
 
+[![Release](https://img.shields.io/github/v/release/TenaciousGee/Orpheus?label=release&color=2a8a2a)](https://github.com/TenaciousGee/Orpheus/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/TenaciousGee/Orpheus/total?color=2a8a2a)](https://github.com/TenaciousGee/Orpheus/releases)
+
 An audiophile music player for Linux, written in Rust with a [Slint](https://slint.dev) interface.
 Gapless, bit-perfect playback; CUE sheets; ReplayGain 2.0; a library with a proper query language;
 playlists, auto-playlists and a queue; detachable visualisations; synced lyrics;
