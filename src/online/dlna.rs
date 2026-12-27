@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 The Orpheus contributors
 
-//! DLNA/UPnP media servers (Plex, Jellyfin, Emby, MiniDLNA, Synology, Twonky…)
-//! as library sources.
+//! DLNA/UPnP media servers (Plex, Emby, MiniDLNA, Synology, Twonky, and
+//! Jellyfin with its DLNA plugin) as library sources. Jellyfin is better read
+//! through its own API: see [`super::jellyfin`].
 //!
 //! A server's music is read from its ContentDirectory and stored in the
 //! library like any other track: the path is the server's stream URL and the
@@ -160,8 +161,16 @@ pub fn describe(location: &str) -> Result<MediaServerInfo> {
     })
 }
 
-/// Find a server from an address the user typed: "192.168.1.20" (Plex or
-/// MiniDLNA ports are tried), "host:port", or a description URL.
+/// Jellyfin's DLNA plugin publishes its description under the server's id,
+/// which `GET /System/Info/Public` gives without a sign-in.
+fn jellyfin_plugin_description(addr: &str) -> Result<String> {
+    let server = super::jellyfin::probe(addr)?;
+    Ok(format!("{}/dlna/{}/description.xml", server.address, server.id))
+}
+
+/// Find a server from an address the user typed: "192.168.1.20" (Plex,
+/// MiniDLNA and Jellyfin's DLNA plugin are tried), "host:port", or a
+/// description URL.
 pub fn probe(addr: &str) -> Result<MediaServerInfo> {
     let a = addr.trim().trim_end_matches('/');
     if a.starts_with("http://") || a.starts_with("https://") {
@@ -192,7 +201,11 @@ pub fn probe(addr: &str) -> Result<MediaServerInfo> {
             Err(e) => last = e,
         }
     }
-    Err(last)
+    // Last, a Jellyfin server with its DLNA plugin (its path needs the server id).
+    match jellyfin_plugin_description(a) {
+        Ok(location) => describe(&location).map_err(|e| e.context("Jellyfin was found, but not its DLNA plugin")),
+        Err(_) => Err(last),
+    }
 }
 
 /// Find a server by UDN: at its last known address first, then on the network.
@@ -661,21 +674,7 @@ pub fn sync(lib: &mut Library, server: &MediaServerInfo, progress: &mut dyn FnMu
         }
     }
 
-    let seen: HashSet<String> = tracks.iter().map(|t| t.path.to_string_lossy().into_owned()).collect();
-    let tx = lib.conn.transaction()?;
-    for t in &tracks {
-        crate::library::upsert_conn(&tx, t)?;
-    }
-    // Songs no longer on the server are hidden (not deleted: stats survive).
-    {
-        let mut st = tx.prepare("SELECT path FROM tracks WHERE root=?1 AND present=1")?;
-        let gone: Vec<String> = st.query_map([&root], |r| r.get(0))?.flatten().filter(|p: &String| !seen.contains(p)).collect();
-        drop(st);
-        for p in gone {
-            tx.execute("UPDATE tracks SET present=0 WHERE path=?1", [p])?;
-        }
-    }
-    tx.commit()?;
+    lib.replace_source_tracks(&root, &tracks)?;
 
     // Album covers, once per album.
     let mut done: HashSet<(String, String)> = HashSet::new();

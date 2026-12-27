@@ -256,9 +256,11 @@ pub struct NetSource {
     pub label: String,
     /// Full name, e.g. "Plex Media Server: Den".
     pub name: String,
-    /// Media servers: last known description URL.
+    /// Media servers: last known description URL. Jellyfin: the server's
+    /// base URL.
     pub location: String,
-    /// Shares: sign-in.
+    /// Shares and Jellyfin: the user name signed in with. (Passwords and
+    /// Jellyfin's access token are in the keyring: see `crate::credentials`.)
     pub user: String,
     pub workgroup: String,
 }
@@ -267,6 +269,16 @@ impl NetSource {
     /// An SMB share (as opposed to a media server).
     pub fn is_share(&self) -> bool {
         self.root.starts_with("smb://")
+    }
+
+    /// A Jellyfin server, read through Jellyfin's own API (not DLNA).
+    pub fn is_jellyfin(&self) -> bool {
+        self.root.starts_with(crate::online::jellyfin::ROOT_SCHEME)
+    }
+
+    /// Needs a stored secret: a share's password or Jellyfin's access token.
+    pub fn has_sign_in(&self) -> bool {
+        self.is_share() || self.is_jellyfin()
     }
 }
 

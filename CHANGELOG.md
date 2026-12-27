@@ -4,6 +4,30 @@ All notable changes to Orpheus are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-27
+
+Full release notes: [docs/release-notes-1.2.0.md](docs/release-notes-1.2.0.md).
+
+### Added
+- Native Jellyfin support. Servers on the local network are found automatically (Jellyfin's own
+  discovery on UDP port 7359) or can be added by address; sign in with a Jellyfin user name and
+  password and the server's music joins the library with a "Jellyfin" badge.
+- Only Jellyfin's sign-in token is kept, in the desktop keyring or the private credentials file;
+  the password is never stored. Remove signs Orpheus out of Jellyfin and deletes the token.
+- Original files are streamed with byte-range requests (no transcoding), with covers, genres and
+  format details read from Jellyfin. Sonos fetches through Orpheus, so the token stays on this
+  computer.
+- A server whose token stops working offers "Sign in again"; its songs are hidden, not lost.
+
+### Fixed
+- Jellyfin 10.9 and later no longer appeared in Settings > Network, because DLNA moved into an
+  optional Jellyfin plugin. Adding a Jellyfin server by address now also finds that plugin, and a
+  server reachable both ways is listed once.
+
+### Changed
+- DLNA servers and Jellyfin update the library through one shared routine, so songs gone from a
+  server are hidden the same way for both.
+
 ## [1.1.0] - 2026-12-19
 
 Full release notes: [docs/release-notes-1.1.0.md](docs/release-notes-1.1.0.md).

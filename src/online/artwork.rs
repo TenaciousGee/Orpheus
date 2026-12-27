@@ -52,7 +52,7 @@ fn read_cached(artist: &str, album: &str) -> Option<Vec<u8>> {
 /// image, then the cache. Media server songs only have the cache (their
 /// covers are fetched when the library syncs).
 pub fn local(t: &Track) -> Option<Vec<u8>> {
-    if crate::vfs::kind(&t.path) == crate::vfs::Kind::Http {
+    if !crate::vfs::has_folder(&t.path) {
         return read_cached(t.group_artist(), &t.album);
     }
     embedded(&t.path).or_else(|| folder_image(t.path.parent()?)).or_else(|| read_cached(t.group_artist(), &t.album))

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 The Orpheus contributors
 
-//! Settings > Network: media servers (DLNA/UPnP) and SMB shares as library
-//! sources. Reading them happens with the library scan (see `start_scan`).
+//! Settings > Network: media servers (DLNA/UPnP and Jellyfin) and SMB shares
+//! as library sources. Reading them happens with the library scan (see
+//! `start_scan`).
 
 use super::keys;
 
@@ -16,6 +17,7 @@ use super::copy;
 use super::*;
 use crate::config::NetSource;
 use crate::online::dlna::{self, MediaServerInfo};
+use crate::online::jellyfin;
 use crate::vfs::smb;
 use crate::NetRow;
 
@@ -44,10 +46,10 @@ impl App {
     /// they're loaded on a worker thread (which also reports where they're kept).
     pub(super) fn init_sources(&self) {
         crate::library::sources::set(&self.settings.network_sources);
-        let shares = share_sources(&self.settings.network_sources);
+        let sign_ins = sign_in_sources(&self.settings.network_sources);
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
-            load_share_sign_ins(&shares);
+            load_sign_ins(&sign_ins);
             crate::util::send_or_drop(&tx, Bg::PasswordStore(crate::credentials::store_in_use()));
         });
     }
@@ -66,11 +68,49 @@ impl App {
         self.ui.set_badges_queue(self.settings.badges_queue);
         let mut servers: Vec<NetRow> = Vec::new();
         for s in self.settings.network_sources.iter().filter(|s| !s.is_share()) {
-            let (detail, problem) = self.status_detail(&s.root, copy::READ_AT_NEXT_SCAN);
-            servers.push(NetRow { root: ss(&s.root), name: ss(&s.name), detail: ss(detail), label: ss(&s.label), added: true, problem });
+            let (mut detail, problem) = self.status_detail(&s.root, copy::READ_AT_NEXT_SCAN);
+            let signed_out = s.is_jellyfin() && detail == copy::JELLYFIN_SIGNED_OUT;
+            if s.is_jellyfin() && !signed_out {
+                detail = copy::signed_in_as(&detail, &s.user);
+            }
+            servers.push(NetRow {
+                root: ss(&s.root),
+                name: ss(&s.name),
+                detail: ss(detail),
+                label: ss(&s.label),
+                added: true,
+                problem,
+                sign_in: signed_out,
+            });
         }
+        // Jellyfin servers not added yet: signing in adds them.
+        for j in &self.jellyfin_servers {
+            if self.settings.network_sources.iter().any(|s| s.root == j.root()) {
+                continue;
+            }
+            servers.push(NetRow {
+                root: ss(j.root()),
+                name: ss(&j.name),
+                detail: ss(copy::jellyfin_at(&j.version, &j.host())),
+                label: ss(jellyfin::BADGE),
+                added: false,
+                problem: false,
+                sign_in: true,
+            });
+        }
+        // Hosts with a Jellyfin server known natively: its DLNA plugin (if
+        // installed) would list the same music twice, so it isn't offered.
+        let jellyfin_hosts: Vec<String> = self
+            .jellyfin_servers
+            .iter()
+            .map(|j| j.host())
+            .chain(self.settings.network_sources.iter().filter(|s| s.is_jellyfin()).filter_map(|s| host_of(&s.location)))
+            .collect();
         for m in &self.media_servers {
             if self.settings.network_sources.iter().any(|s| s.root == m.root()) {
+                continue;
+            }
+            if m.default_label() == jellyfin::BADGE && host_of(&m.location).is_some_and(|h| jellyfin_hosts.contains(&h)) {
                 continue;
             }
             let host = url::Url::parse(&m.location).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
@@ -86,6 +126,7 @@ impl App {
                 label: ss(m.default_label()),
                 added: false,
                 problem: false,
+                sign_in: false,
             });
         }
         let shares: Vec<NetRow> = self
@@ -103,6 +144,7 @@ impl App {
                     label: ss(&s.label),
                     added: true,
                     problem,
+                    sign_in: false,
                 }
             })
             .collect();
@@ -122,7 +164,14 @@ impl App {
         self.ui.set_net_searching(true);
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
-            crate::util::send_or_drop(&tx, Bg::MediaServers(dlna::discover(Duration::from_millis(MEDIA_SERVER_SEARCH_MS))));
+            let wait = Duration::from_millis(MEDIA_SERVER_SEARCH_MS);
+            let jf = std::thread::spawn(move || jellyfin::discover(wait));
+            let found = dlna::discover(wait);
+            let jellyfin_found = jf.join().unwrap_or_else(|_| {
+                log::error!("Jellyfin discovery stopped unexpectedly");
+                Vec::new()
+            });
+            crate::util::send_or_drop(&tx, Bg::MediaServers(found, jellyfin_found));
         });
     }
 
@@ -134,7 +183,7 @@ impl App {
         }
     }
 
-    pub(super) fn on_media_servers(&mut self, found: Vec<MediaServerInfo>) {
+    pub(super) fn on_media_servers(&mut self, found: Vec<MediaServerInfo>, jellyfin_found: Vec<jellyfin::ServerInfo>) {
         self.ui.set_net_searching(false);
         // Keep servers added by address that SSDP didn't see.
         for m in std::mem::take(&mut self.media_servers) {
@@ -142,8 +191,14 @@ impl App {
                 self.media_servers.push(m);
             }
         }
-        let n = found.len();
+        for j in std::mem::take(&mut self.jellyfin_servers) {
+            if !jellyfin_found.iter().any(|f| f.id == j.id) {
+                self.jellyfin_servers.push(j);
+            }
+        }
+        let n = found.len() + jellyfin_found.len();
         self.media_servers.extend(found);
+        self.jellyfin_servers.extend(jellyfin_found);
         self.ui.set_net_status(ss(copy::media_servers_found(n)));
         self.push_net();
     }
@@ -190,12 +245,31 @@ impl App {
                     self.add_server(m);
                 }
             }
+            keys::network::SIGN_IN => self.open_jellyfin_form(root),
             keys::network::REMOVE => {
                 let Some(i) = self.settings.network_sources.iter().position(|s| s.root == root) else { return };
                 let s = self.settings.network_sources.remove(i);
                 if s.is_share() {
                     let root = s.root.clone();
                     std::thread::spawn(move || crate::credentials::forget(&root));
+                } else if s.is_jellyfin() {
+                    let (root, address) = (s.root.clone(), s.location.clone());
+                    std::thread::spawn(move || {
+                        if let Some(token) = crate::credentials::password(&root) {
+                            jellyfin::sign_out(&address, &token);
+                        }
+                        jellyfin::forget_session(jellyfin::id_of(&root));
+                        crate::credentials::forget(&root);
+                    });
+                    // Keep it listed, so it can be signed in to again.
+                    if !self.jellyfin_servers.iter().any(|j| j.root() == s.root) {
+                        self.jellyfin_servers.push(jellyfin::ServerInfo {
+                            id: jellyfin::id_of(&s.root).to_string(),
+                            name: s.name.clone(),
+                            address: s.location.clone(),
+                            version: String::new(),
+                        });
+                    }
                 } else if !self.media_servers.iter().any(|m| m.root() == s.root) {
                     // Keep it listed, so it can be added back with one click.
                     self.media_servers.push(MediaServerInfo {
@@ -235,6 +309,8 @@ impl App {
         if s.label.is_empty() {
             s.label = if s.is_share() {
                 smb::server_share(&s.root).map(|x| x.0).unwrap_or_default()
+            } else if s.is_jellyfin() {
+                jellyfin::BADGE.to_string()
             } else {
                 self.media_servers.iter().find(|m| m.root() == root).map(|m| m.default_label()).unwrap_or_else(|| "DLNA".into())
             };
@@ -254,8 +330,100 @@ impl App {
         self.ui.set_net_status(ss(copy::looking_for_server(&addr)));
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
+            // A Jellyfin server is read through its own API, after signing in.
+            if let Ok(s) = jellyfin::probe(&addr) {
+                crate::util::send_or_drop(&tx, Bg::JellyfinFound(s));
+                return;
+            }
             crate::util::send_or_drop(&tx, Bg::ServerProbed(dlna::probe(&addr).map_err(|e| copy::no_server_at(&addr, format!("{e:#}")))));
         });
+    }
+
+    /// Open the Jellyfin sign-in form for a server listed under `root`
+    /// (found on the network, or added before and now signed out).
+    fn open_jellyfin_form(&mut self, root: &str) {
+        let known =
+            self.settings.network_sources.iter().find(|s| s.root == root).map(|s| (s.location.clone(), s.user.clone(), s.name.clone()));
+        let found = self.jellyfin_servers.iter().find(|j| j.root() == root).map(|j| (j.address.clone(), String::new(), j.name.clone()));
+        let Some((address, user, name)) = known.or(found) else { return };
+        self.ui.set_jf_address(ss(address));
+        self.ui.set_jf_user(ss(user));
+        self.ui.set_jf_pass(ss(""));
+        self.ui.set_jf_status(ss(copy::sign_in_to(&name)));
+        self.ui.set_jf_form(true);
+    }
+
+    /// A Jellyfin server found at a typed address: ask for a sign-in.
+    pub(super) fn on_jellyfin_found(&mut self, s: jellyfin::ServerInfo) {
+        self.ui.set_net_address(ss(""));
+        self.ui.set_net_status(ss(""));
+        if !self.jellyfin_servers.iter().any(|j| j.id == s.id) {
+            self.jellyfin_servers.push(s.clone());
+        }
+        self.push_net();
+        self.open_jellyfin_form(&s.root());
+    }
+
+    /// The sign-in form's button: check the address and sign in, off the UI thread.
+    pub(super) fn jellyfin_sign_in(&mut self) {
+        let address = self.ui.get_jf_address().trim().to_string();
+        let user = self.ui.get_jf_user().trim().to_string();
+        let password = self.ui.get_jf_pass().to_string();
+        if address.is_empty() || user.is_empty() {
+            self.ui.set_jf_status(ss(copy::JELLYFIN_FORM_HELP));
+            return;
+        }
+        self.ui.set_jf_checking(true);
+        self.ui.set_jf_status(ss(copy::SIGNING_IN));
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let r = jellyfin::probe(&address)
+                .and_then(|server| jellyfin::sign_in(&server.address, &user, &password).map(|token| (server, user, token)))
+                .map_err(|e| copy::jellyfin_sign_in_failed(format!("{e:#}")));
+            crate::util::send_or_drop(&tx, Bg::JellyfinSignedIn(r));
+        });
+    }
+
+    pub(super) fn on_jellyfin_signed_in(&mut self, r: Result<(jellyfin::ServerInfo, String, String), String>) {
+        self.ui.set_jf_checking(false);
+        let (server, user, token) = match r {
+            Ok(x) => x,
+            Err(e) => {
+                self.ui.set_jf_status(ss(e));
+                return;
+            }
+        };
+        let root = server.root();
+        jellyfin::set_session(&server.id, &server.address, &token);
+        self.save_secret(&root, token);
+        match self.settings.network_sources.iter_mut().find(|s| s.root == root) {
+            // Signing in again: keep its badge, update the rest.
+            Some(s) => {
+                s.location = server.address.clone();
+                s.user = user;
+                s.name = server.name.clone();
+            }
+            None => self.settings.network_sources.push(NetSource {
+                root: root.clone(),
+                label: jellyfin::BADGE.into(),
+                name: server.name.clone(),
+                location: server.address.clone(),
+                user,
+                ..Default::default()
+            }),
+        }
+        if !self.jellyfin_servers.iter().any(|j| j.id == server.id) {
+            self.jellyfin_servers.push(server.clone());
+        }
+        self.source_status.remove(&root);
+        self.init_sources();
+        self.settings.save();
+        self.ui.set_jf_pass(ss(""));
+        self.ui.set_jf_form(false);
+        self.ui.set_jf_status(ss(""));
+        self.ui.set_net_status(ss(copy::adding_server(&server.name)));
+        self.push_net();
+        self.sync_sources_now();
     }
 
     pub(super) fn on_server_probed(&mut self, r: Result<MediaServerInfo, String>) {
@@ -302,12 +470,12 @@ impl App {
         });
     }
 
-    /// Keep a new share's password: usable at once, stored (keyring or
-    /// file) in the background. The user hears about it only if the keyring
-    /// is there but refused, or if it couldn't be saved at all.
-    fn save_share_password(&self, src: &NetSource, pw: String) {
-        crate::credentials::remember(&src.root, &pw);
-        let (root, tx) = (src.root.clone(), self.bg_tx.clone());
+    /// Keep a share's password or Jellyfin's access token: usable at once,
+    /// stored (keyring or file) in the background. The user hears about it
+    /// only if the keyring is there but refused, or if it couldn't be saved.
+    fn save_secret(&self, root: &str, pw: String) {
+        crate::credentials::remember(root, &pw);
+        let (root, tx) = (root.to_string(), self.bg_tx.clone());
         std::thread::spawn(move || {
             use crate::credentials::Saved;
             match crate::credentials::save(&root, &pw) {
@@ -325,7 +493,7 @@ impl App {
         self.ui.set_share_checking(false);
         match r {
             Ok((src, pw, _)) => {
-                self.save_share_password(&src, pw);
+                self.save_secret(&src.root, pw);
                 let name = src.root.clone();
                 self.settings.network_sources.push(src);
                 self.init_sources();
@@ -360,18 +528,28 @@ impl App {
     }
 }
 
-/// The SMB shares among the network sources.
-pub(super) fn share_sources(sources: &[NetSource]) -> Vec<NetSource> {
-    sources.iter().filter(|s| s.is_share()).cloned().collect()
+/// The sources that need a stored secret: SMB shares and Jellyfin servers.
+pub(super) fn sign_in_sources(sources: &[NetSource]) -> Vec<NetSource> {
+    sources.iter().filter(|s| s.has_sign_in()).cloned().collect()
 }
 
-/// Give the SMB layer each share's sign-in. Blocks on the keyring (which may
-/// ask the user to unlock it), so call it from a worker thread.
-pub(super) fn load_share_sign_ins(shares: &[NetSource]) {
-    for s in shares {
-        let password = crate::credentials::password(&s.root).unwrap_or_default();
-        smb::set_credentials(&s.root, &s.user, &password, &s.workgroup);
+/// Give the SMB layer each share's sign-in, and the Jellyfin layer each
+/// server's token. Blocks on the keyring (which may ask the user to unlock
+/// it), so call it from a worker thread.
+pub(super) fn load_sign_ins(sources: &[NetSource]) {
+    for s in sources {
+        let secret = crate::credentials::password(&s.root);
+        if s.is_share() {
+            smb::set_credentials(&s.root, &s.user, &secret.unwrap_or_default(), &s.workgroup);
+        } else if let Some(token) = secret.filter(|_| s.is_jellyfin()) {
+            jellyfin::set_session(jellyfin::id_of(&s.root), &s.location, &token);
+        }
     }
+}
+
+/// The host of a URL ("192.168.1.20"), if it has one.
+fn host_of(url: &str) -> Option<String> {
+    url::Url::parse(url).ok()?.host_str().map(str::to_string)
 }
 
 #[cfg(test)]

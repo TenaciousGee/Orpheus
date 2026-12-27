@@ -53,6 +53,8 @@ export struct NetRow {
     label: string,
     added: bool,
     problem: bool,
+    // A Jellyfin server that needs signing in to (not yet, or again).
+    sign-in: bool,
 }
 
 export struct LyricLine {
@@ -1123,6 +1125,13 @@ export component AppWindow inherits Window {
     in-out property <bool> badges-library: true;
     in-out property <bool> badges-queue: true;
     in property <string> share-status;
+    // Jellyfin sign-in form on the Network page.
+    in-out property <bool> jf-form;
+    in-out property <string> jf-address;
+    in-out property <string> jf-user;
+    in-out property <string> jf-pass;
+    in property <string> jf-status;
+    in property <bool> jf-checking;
     // Where share passwords are kept (keyring or file); set from Rust.
     in property <string> password-note;
     in property <[string]> routes;
@@ -1308,6 +1317,7 @@ export component AppWindow inherits Window {
     callback net-label(string, string);       // root, badge text
     callback net-add-address(string);
     callback share-connect();
+    callback jellyfin-sign-in();
     callback badges-changed();
     callback remove-root(int);
     callback rescan();
@@ -2483,7 +2493,7 @@ export component AppWindow inherits Window {
                         spacing: 8px;
                         Text { text: "Media servers"; color: Theme.text; font-weight: 600; }
                         Text {
-                            text: "Plex, Jellyfin, Emby, MiniDLNA, Synology and other DLNA/UPnP servers. Their music joins your library, marked with the server's name.";
+                            text: "Jellyfin (sign in with your Jellyfin account), plus Plex, Emby, MiniDLNA, Synology and other DLNA/UPnP servers. Their music joins your library, marked with the server's name.";
                             color: Theme.text-dim;
                             font-size: 11.5px;
                             wrap: word-wrap;
@@ -2520,11 +2530,17 @@ export component AppWindow inherits Window {
                                             text: s.label;
                                             edited(t) => { root.net-label(s.root, t); }
                                         }
+                                        if s.added && s.sign-in: GoldButton {
+                                            y: 7px;
+                                            text: "Sign in again";
+                                            primary: true;
+                                            clicked => { root.net-action("signin", s.root); }
+                                        }
                                         GoldButton {
                                             y: 7px;
-                                            text: s.added ? "Remove" : "Add to library";
+                                            text: s.added ? "Remove" : (s.sign-in ? "Sign in\u{2026}" : "Add to library");
                                             primary: !s.added;
-                                            clicked => { root.net-action(s.added ? "remove" : "add", s.root); }
+                                            clicked => { root.net-action(s.added ? "remove" : (s.sign-in ? "signin" : "add"), s.root); }
                                         }
                                     }
                                 }
@@ -2539,11 +2555,63 @@ export component AppWindow inherits Window {
                             }
                             LineEdit {
                                 horizontal-stretch: 1;
-                                placeholder-text: "Or add a server by address, e.g. 192.168.1.20 (Plex: port 32469)";
+                                placeholder-text: "Or add a server by address, e.g. 192.168.1.20 (Plex: port 32469, Jellyfin: 8096)";
                                 text <=> root.net-address;
                                 accepted(t) => { root.net-add-address(t); }
                             }
                             GoldButton { text: "Add"; enabled: root.net-address != ""; clicked => { root.net-add-address(root.net-address); } }
+                        }
+                        if root.jf-form: Rectangle {
+                            background: Theme.panel-2;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 6px;
+                                Text { text: "Sign in to Jellyfin"; color: Theme.text; font-weight: 600; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { width: 90px; text: "Address"; color: Theme.text-dim; vertical-alignment: center; }
+                                    LineEdit { horizontal-stretch: 1; placeholder-text: "e.g. 192.168.1.20 or https://jellyfin.example.org"; text <=> root.jf-address; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { width: 90px; text: "User name"; color: Theme.text-dim; vertical-alignment: center; }
+                                    LineEdit { horizontal-stretch: 1; text <=> root.jf-user; }
+                                    Text { text: "Password"; color: Theme.text-dim; vertical-alignment: center; }
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        input-type: password;
+                                        text <=> root.jf-pass;
+                                        accepted(t) => { root.jellyfin-sign-in(); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: root.jf-status;
+                                        color: Theme.text-faint;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                        vertical-alignment: center;
+                                    }
+                                    GoldButton { text: "Cancel"; clicked => { root.jf-form = false; } }
+                                    GoldButton {
+                                        text: root.jf-checking ? "Signing in\u{2026}" : "Sign in";
+                                        primary: true;
+                                        enabled: !root.jf-checking && root.jf-address != "" && root.jf-user != "";
+                                        clicked => { root.jellyfin-sign-in(); }
+                                    }
+                                }
+                                Text {
+                                    text: "Orpheus keeps a sign-in token from Jellyfin in your keyring, never your password. Remove the server here, or its device in Jellyfin's dashboard, to sign out.";
+                                    color: Theme.text-faint;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
                         }
                         Text { text: root.net-status; color: Theme.text-faint; font-size: 11px; wrap: word-wrap; }
 

@@ -67,8 +67,12 @@ enum Bg {
     SystemDark(bool),
     /// Where share passwords are being kept (found at start-up).
     PasswordStore(crate::credentials::Store),
-    /// Media servers found on the network.
-    MediaServers(Vec<crate::online::dlna::MediaServerInfo>),
+    /// Media servers found on the network: DLNA ones, and Jellyfin servers.
+    MediaServers(Vec<crate::online::dlna::MediaServerInfo>, Vec<crate::online::jellyfin::ServerInfo>),
+    /// A Jellyfin server found at a typed address: it needs a sign-in.
+    JellyfinFound(crate::online::jellyfin::ServerInfo),
+    /// Signing in to Jellyfin: (server, user name, access token) or why not.
+    JellyfinSignedIn(Result<(crate::online::jellyfin::ServerInfo, String, String), String>),
     /// A server added by address.
     ServerProbed(Result<crate::online::dlna::MediaServerInfo, String>),
     /// A share checked before adding it: (source, password) or why not.
@@ -242,6 +246,51 @@ fn sync_media_server(lib: &mut Library, source: &NetSource, tx: &Sender<Bg>) -> 
     }
 }
 
+/// Bring one Jellyfin server's songs up to date. Returns how many were added.
+/// Its songs are hidden while it can't be reached, or if its sign-in has
+/// stopped working (the row on the Network page then offers to sign in again).
+fn sync_jellyfin_server(lib: &mut Library, source: &NetSource, tx: &Sender<Bg>) -> usize {
+    use crate::online::jellyfin;
+    let root = &source.root;
+    let id = jellyfin::id_of(root);
+    crate::util::send_or_drop(tx, Bg::ScanProgress(0, 0, copy::looking_for_source(&source.label)));
+    let Some(server) = jellyfin::locate(id, &source.location) else {
+        crate::util::log_failure("mark offline", crate::online::dlna::mark_offline(lib, root));
+        crate::util::send_or_drop(tx, Bg::SourceStatus(root.clone(), Err(copy::JELLYFIN_UNREACHABLE.into()), None));
+        return 0;
+    };
+    if server.address != source.location {
+        // It moved: point the sign-in at the new address.
+        if let Some(token) = crate::credentials::password(root) {
+            jellyfin::set_session(id, &server.address, &token);
+        }
+    }
+    let before = lib.count_in_root(root);
+    let mut last = Instant::now();
+    let r = jellyfin::sync(lib, id, &mut |n| {
+        if last.elapsed() > Duration::from_millis(SOURCE_PROGRESS_INTERVAL_MS) {
+            last = Instant::now();
+            crate::util::send_or_drop(tx, Bg::ScanProgress(n, 0, copy::reading_source(&source.label, n)));
+        }
+    });
+    let location = Some(server.address.clone());
+    match r {
+        Ok(n) => {
+            crate::util::send_or_drop(tx, Bg::SourceStatus(root.clone(), Ok(n), location));
+            lib.count_in_root(root).saturating_sub(before) as usize
+        }
+        Err(e) if jellyfin::is_signed_out(&e) => {
+            crate::util::log_failure("mark offline", crate::online::dlna::mark_offline(lib, root));
+            crate::util::send_or_drop(tx, Bg::SourceStatus(root.clone(), Err(copy::JELLYFIN_SIGNED_OUT.into()), location));
+            0
+        }
+        Err(e) => {
+            crate::util::send_or_drop(tx, Bg::SourceStatus(root.clone(), Err(copy::source_unreadable(format!("{e:#}"))), location));
+            0
+        }
+    }
+}
+
 fn queue_path() -> PathBuf {
     crate::config::data_dir().join(crate::config::QUEUE_FILE)
 }
@@ -319,6 +368,7 @@ pub struct App {
     scan_missing_before: u64,
     /// Settings > Network: servers seen on the network, and each source's state.
     media_servers: Vec<crate::online::dlna::MediaServerInfo>,
+    jellyfin_servers: Vec<crate::online::jellyfin::ServerInfo>,
     source_status: HashMap<String, Result<usize, String>>,
     net_searched: Option<Instant>,
     /// A source was added while a scan was running: scan again after it.
@@ -462,6 +512,7 @@ impl App {
             scan_before: 0,
             scan_missing_before: 0,
             media_servers: Vec::new(),
+            jellyfin_servers: Vec::new(),
             source_status: HashMap::new(),
             net_searched: None,
             sync_again: false,
@@ -766,6 +817,7 @@ impl App {
         on!(app, ui, on_net_label, |a, root: SharedString, label: SharedString| a.net_label(&root, &label));
         on!(app, ui, on_net_add_address, |a, addr: SharedString| a.net_add_address(&addr));
         on!(app, ui, on_share_connect, |a| a.share_connect());
+        on!(app, ui, on_jellyfin_sign_in, |a| a.jellyfin_sign_in());
         on!(app, ui, on_badges_changed, |a| a.badges_changed());
         on!(app, ui, on_jump_letter, |a, l: SharedString| a.jump_to_artist(&l, false));
         {
@@ -1194,7 +1246,9 @@ impl App {
             }
             Bg::SystemDark(d) => self.on_system_dark(d),
             Bg::PasswordStore(store) => self.ui.set_password_note(ss(copy::password_store_note(store))),
-            Bg::MediaServers(v) => self.on_media_servers(v),
+            Bg::MediaServers(v, j) => self.on_media_servers(v, j),
+            Bg::JellyfinFound(s) => self.on_jellyfin_found(s),
+            Bg::JellyfinSignedIn(r) => self.on_jellyfin_signed_in(r),
             Bg::ServerProbed(r) => self.on_server_probed(r),
             Bg::ShareChecked(r) => self.on_share_checked(r),
             Bg::SourceStatus(root, r, loc) => self.on_source_status(root, r, loc),
@@ -1798,8 +1852,8 @@ impl App {
         self.ui.set_busy(!self.scan_quiet);
         // Folders and SMB shares are scanned alike; media servers are read after.
         let mut roots = self.settings.library_roots.clone();
-        let share_sources = sources::share_sources(&self.settings.network_sources);
-        let shares: Vec<String> = share_sources.iter().map(|s| s.root.clone()).collect();
+        let sign_ins = sources::sign_in_sources(&self.settings.network_sources);
+        let shares: Vec<String> = sign_ins.iter().filter(|s| s.is_share()).map(|s| s.root.clone()).collect();
         roots.extend(shares.iter().map(PathBuf::from));
         let servers: Vec<NetSource> = self.settings.network_sources.iter().filter(|s| !s.is_share()).cloned().collect();
         let tx = self.bg_tx.clone();
@@ -1807,7 +1861,7 @@ impl App {
             let r = Library::open_default().and_then(|mut lib| {
                 // The sign-ins may still be loading from the keyring; this
                 // waits for them (and finds them cached if they're done).
-                sources::load_share_sign_ins(&share_sources);
+                sources::load_sign_ins(&sign_ins);
                 let reachable = reachable_shares(&shares, &tx);
                 let mut last = Instant::now();
                 let mut added = crate::library::scan::scan(&mut lib, &roots, |p| {
@@ -1820,7 +1874,11 @@ impl App {
                     crate::util::send_or_drop(&tx, Bg::SourceStatus(s.clone(), Ok(lib.count_in_root(&s) as usize), None));
                 }
                 for server in &servers {
-                    added += sync_media_server(&mut lib, server, &tx);
+                    added += if server.is_jellyfin() {
+                        sync_jellyfin_server(&mut lib, server, &tx)
+                    } else {
+                        sync_media_server(&mut lib, server, &tx)
+                    };
                 }
                 Ok(added)
             });

@@ -30,8 +30,10 @@ pub fn badge(root: &str) -> Option<String> {
     // A source that has been removed but whose songs are still cached.
     Some(if root.starts_with("smb://") {
         crate::vfs::smb::server_share(root).map(|x| x.0).unwrap_or_else(|| "SMB".into())
+    } else if root.starts_with(crate::online::jellyfin::ROOT_SCHEME) {
+        crate::online::jellyfin::BADGE.into()
     } else {
-        "DLNA".into()
+        crate::online::dlna::GENERIC_BADGE.into()
     })
 }
 
@@ -45,5 +47,6 @@ mod tests {
         assert_eq!(badge("/home/me/Music"), None);
         assert_eq!(badge("dlna://abc").as_deref(), Some("Plex"));
         assert_eq!(badge("smb://diskstation/music").as_deref(), Some("diskstation"));
+        assert_eq!(badge("jellyfin://removed-server").as_deref(), Some("Jellyfin"));
     }
 }

@@ -2,11 +2,13 @@
 // Copyright (C) 2026 The Orpheus contributors
 
 //! One way to open music wherever it lives: local files, tracks on DLNA/UPnP
-//! media servers (`http://…`) and SMB shares (`smb://server/share/…`).
+//! media servers (`http://…`), SMB shares (`smb://server/share/…`) and
+//! Jellyfin servers (`jellyfin://<server id>/<item id>.<ext>`, fetched over
+//! HTTP with the user's sign-in; see [`crate::online::jellyfin`]).
 //!
 //! Library paths keep their URL form, so everything above this layer (the
 //! decoder, tag reader, waveform, artwork, Sonos streaming) works the same for
-//! all three.
+//! all of them.
 
 pub mod http;
 pub mod smb;
@@ -21,15 +23,18 @@ pub enum Kind {
     Local,
     Http,
     Smb,
+    Jellyfin,
 }
 
-/// Which kind of location a path is: local, HTTP(S) or SMB.
+/// Which kind of location a path is: local, HTTP(S), SMB or Jellyfin.
 pub fn kind(p: &Path) -> Kind {
     let s = p.as_os_str().as_encoded_bytes();
     if s.starts_with(b"smb://") {
         Kind::Smb
     } else if s.starts_with(b"http://") || s.starts_with(b"https://") {
         Kind::Http
+    } else if s.starts_with(crate::online::jellyfin::ROOT_SCHEME.as_bytes()) {
+        Kind::Jellyfin
     } else {
         Kind::Local
     }
@@ -38,6 +43,12 @@ pub fn kind(p: &Path) -> Kind {
 /// Is the file on the network (slow to read, may be unavailable)?
 pub fn is_remote(p: &Path) -> bool {
     kind(p) != Kind::Local
+}
+
+/// Does the file sit in a folder that can be looked in, for a cover image or
+/// lyrics beside it? (Media servers only offer the tracks themselves.)
+pub fn has_folder(p: &Path) -> bool {
+    matches!(kind(p), Kind::Local | Kind::Smb)
 }
 
 /// Text form of a path or URL.
@@ -72,6 +83,10 @@ pub fn open(p: &Path) -> io::Result<Media> {
         }
         Kind::Http => Ok(Media::Http(http::HttpReader::open(&text(p))?)),
         Kind::Smb => Ok(Media::Smb(smb::SmbFile::open(&text(p))?)),
+        Kind::Jellyfin => {
+            let (url, authorization) = crate::online::jellyfin::stream_request(&text(p))?;
+            Ok(Media::Http(http::HttpReader::open_authorized(&url, Some(authorization))?))
+        }
     }
 }
 
@@ -115,6 +130,10 @@ pub fn read(p: &Path) -> io::Result<Vec<u8>> {
     match kind(p) {
         Kind::Local => std::fs::read(p),
         Kind::Http => http::get_bytes(&text(p), MAX_SMALL_FILE_BYTES),
+        Kind::Jellyfin => {
+            let (url, authorization) = crate::online::jellyfin::stream_request(&text(p))?;
+            http::get_bytes_authorized(&url, Some(&authorization), MAX_SMALL_FILE_BYTES)
+        }
         Kind::Smb => {
             let mut f = smb::SmbFile::open(&text(p))?;
             if f.len() > MAX_SMALL_FILE_BYTES {
@@ -159,7 +178,7 @@ pub fn list_dir(p: &Path) -> io::Result<Vec<Entry>> {
                 .map(|e| Entry { path: PathBuf::from(format!("{base}/{}", e.name)), is_dir: e.is_dir, mtime: e.mtime })
                 .collect())
         }
-        Kind::Http => Err(io::Error::new(io::ErrorKind::Unsupported, "can't list a media server like a folder")),
+        Kind::Http | Kind::Jellyfin => Err(io::Error::new(io::ErrorKind::Unsupported, "can't list a media server like a folder")),
     }
 }
 
@@ -209,8 +228,9 @@ pub fn read_tags(p: &Path) -> anyhow::Result<lofty::file::TaggedFile> {
 }
 
 // ----------------------------------------------------------------------------
-// Loopback proxy, so FFmpeg (WavPack, APE, Opus…) can read SMB files: it gets
-// a 127.0.0.1 URL with Range support instead of a path it couldn't open.
+// Loopback proxy, so FFmpeg (WavPack, APE, Opus…) can read SMB and Jellyfin
+// files: it gets a 127.0.0.1 URL with Range support instead of a path it
+// couldn't open (or a server URL that would need the user's sign-in).
 
 mod proxy {
     use super::*;
@@ -265,11 +285,11 @@ mod proxy {
 }
 
 /// Something FFmpeg can open: the path itself, the media server URL, or a
-/// loopback URL for an SMB file.
+/// loopback URL for an SMB or Jellyfin file.
 pub fn ffmpeg_input(p: &Path) -> std::ffi::OsString {
     match kind(p) {
-        Kind::Smb => proxy::url(p).map(Into::into).unwrap_or_else(|| p.as_os_str().to_owned()),
-        _ => p.as_os_str().to_owned(),
+        Kind::Smb | Kind::Jellyfin => proxy::url(p).map(Into::into).unwrap_or_else(|| p.as_os_str().to_owned()),
+        Kind::Local | Kind::Http => p.as_os_str().to_owned(),
     }
 }
 

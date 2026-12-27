@@ -17,6 +17,7 @@ use crate::model::{Track, TrackId};
 use crate::util::now_unix_secs;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const COLS: &str = "id, path, cue_path, cue_index, start_ms, end_ms, title, artist, album, album_artist, genre, mood, bpm, year, track_no, disc_no, duration_ms, sample_rate, bits, channels, codec, bitrate, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, rating, play_count, loved, last_played, added, mtime, root, present";
@@ -208,6 +209,28 @@ impl Library {
         )?;
         // Only once: the old entry keeps nothing to carry again.
         self.conn.execute("UPDATE tracks SET play_count=0, rating=0, loved=0 WHERE id=?1", [from])?;
+        Ok(())
+    }
+
+    /// Make the library's songs from one network source (`root`) match
+    /// `tracks`: new and changed songs are stored, and songs the source no
+    /// longer has are hidden rather than deleted, so their ratings, play
+    /// counts and playlist places come back if they return. One transaction.
+    pub fn replace_source_tracks(&mut self, root: &str, tracks: &[Track]) -> Result<()> {
+        let seen: HashSet<String> = tracks.iter().map(|t| t.path.to_string_lossy().into_owned()).collect();
+        let tx = self.conn.transaction()?;
+        for t in tracks {
+            upsert_conn(&tx, t)?;
+        }
+        let gone: Vec<String> = {
+            let mut st = tx.prepare("SELECT path FROM tracks WHERE root=?1 AND present=1")?;
+            let paths = st.query_map([root], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+            paths.into_iter().filter(|p| !seen.contains(p)).collect()
+        };
+        for p in gone {
+            tx.execute("UPDATE tracks SET present=0 WHERE path=?1", [p])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

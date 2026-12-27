@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 The Orpheus contributors
 
-//! A seekable reader over HTTP, for tracks on DLNA/UPnP media servers.
+//! A seekable reader over HTTP, for tracks on DLNA/UPnP media servers and
+//! Jellyfin (which also needs an `Authorization` header on each request).
 //!
 //! Reads are fetched with Range requests in growing chunks (small at first so
 //! a track starts quickly, larger while playing through). Servers that ignore
@@ -24,6 +25,8 @@ fn agent() -> &'static ureq::Agent {
 
 pub struct HttpReader {
     url: String,
+    /// Sent as the `Authorization` header with every request, if set.
+    authorization: Option<String>,
     len: Option<u64>,
     pos: u64,
     buf: Vec<u8>,
@@ -45,8 +48,14 @@ impl HttpReader {
     /// Open a URL for reading. The first chunk is fetched now, so a URL that
     /// doesn't work fails here rather than on the first read.
     pub fn open(url: &str) -> io::Result<HttpReader> {
+        Self::open_authorized(url, None)
+    }
+
+    /// As [`HttpReader::open`], sending `authorization` with each request.
+    pub fn open_authorized(url: &str, authorization: Option<String>) -> io::Result<HttpReader> {
         let mut r = HttpReader {
             url: url.to_string(),
+            authorization,
             len: None,
             pos: 0,
             buf: Vec::new(),
@@ -64,12 +73,16 @@ impl HttpReader {
         self.len
     }
 
+    fn get(&self) -> ureq::Request {
+        request(&self.url, self.authorization.as_deref())
+    }
+
     fn fetch(&mut self) -> io::Result<()> {
         if !self.ranges {
             return self.fetch_stream();
         }
         let end = self.pos + self.chunk - 1;
-        let resp = agent().get(&self.url).set("Range", &format!("bytes={}-{}", self.pos, end)).call().map_err(io_err)?;
+        let resp = self.get().set("Range", &format!("bytes={}-{}", self.pos, end)).call().map_err(io_err)?;
         if resp.status() == HTTP_PARTIAL_CONTENT {
             if let Some(total) = resp.header("Content-Range").and_then(|v| v.rsplit('/').next()).and_then(|t| t.trim().parse().ok()) {
                 self.len = Some(total);
@@ -95,7 +108,7 @@ impl HttpReader {
             None => true,
         };
         if restart {
-            let resp = agent().get(&self.url).call().map_err(io_err)?;
+            let resp = self.get().call().map_err(io_err)?;
             self.stream = Some((0, Box::new(resp.into_reader())));
         }
         let (p, s) = self.stream.as_mut().expect("a stream was opened above if there wasn't one");
@@ -154,9 +167,23 @@ impl Seek for HttpReader {
     }
 }
 
+/// A GET request, with the `Authorization` header if one is given.
+fn request(url: &str, authorization: Option<&str>) -> ureq::Request {
+    let r = agent().get(url);
+    match authorization {
+        Some(a) => r.set("Authorization", a),
+        None => r,
+    }
+}
+
 /// Fetch a small resource (cover art) in one go.
 pub fn get_bytes(url: &str, limit: u64) -> io::Result<Vec<u8>> {
-    let resp = agent().get(url).call().map_err(io_err)?;
+    get_bytes_authorized(url, None, limit)
+}
+
+/// As [`get_bytes`], sending `authorization` with the request.
+pub fn get_bytes_authorized(url: &str, authorization: Option<&str>, limit: u64) -> io::Result<Vec<u8>> {
+    let resp = request(url, authorization).call().map_err(io_err)?;
     let mut v = Vec::new();
     resp.into_reader().take(limit).read_to_end(&mut v)?;
     Ok(v)

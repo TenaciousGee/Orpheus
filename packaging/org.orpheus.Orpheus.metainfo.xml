@@ -38,6 +38,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.2.0" date="2026-12-27">
+      <url type="details">https://github.com/TenaciousGee/Orpheus/releases/tag/v1.2.0</url>
+      <description>
+        <p>Sign in to Jellyfin and its music joins your library, streamed as the original files.
+        Only a sign-in token is kept, in your keyring; never your password.</p>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-12-19">
       <url type="details">https://github.com/TenaciousGee/Orpheus/releases/tag/v1.1.0</url>
       <description>

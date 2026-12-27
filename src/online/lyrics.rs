@@ -118,7 +118,7 @@ pub fn local(t: &Track) -> Option<Lyrics> {
         candidates.insert(0, dir.join(format!("{:02} - {}.lrc", n, t.display_title())));
     }
     // Media server tracks have no folder to hold a sidecar file.
-    let sidecars = crate::vfs::kind(&t.path) != crate::vfs::Kind::Http;
+    let sidecars = crate::vfs::has_folder(&t.path);
     for c in candidates.into_iter().filter(|_| sidecars) {
         if let Ok(bytes) = crate::vfs::read(&c) {
             let mut l = parse_lrc(&crate::cue::decode_text(&bytes));

@@ -375,6 +375,28 @@ pub fn shares_need(e: impl Display) -> String {
 }
 
 pub const SERVER_UNREACHABLE: &str = "Can't be reached: is it switched on, with DLNA enabled?";
+pub const JELLYFIN_UNREACHABLE: &str = "Can't be reached: is the Jellyfin server running?";
+/// Also how the Network page knows to offer "Sign in again".
+pub const JELLYFIN_SIGNED_OUT: &str = "Signed out: choose Sign in again";
+pub const JELLYFIN_FORM_HELP: &str = "Enter the server's address and your Jellyfin user name.";
+pub const SIGNING_IN: &str = "Signing in\u{2026}";
+
+/// A Jellyfin server found on the network, not yet signed in to.
+pub fn jellyfin_at(version: &str, host: &str) -> String {
+    if version.is_empty() {
+        format!("Jellyfin at {host} \u{00B7} sign in to add its music")
+    } else {
+        format!("Jellyfin {version} at {host} \u{00B7} sign in to add its music")
+    }
+}
+
+pub fn sign_in_to(server: &str) -> String {
+    format!("Sign in to {server} with your Jellyfin account.")
+}
+
+pub fn jellyfin_sign_in_failed(e: impl Display) -> String {
+    format!("Couldn't sign in: {e}")
+}
 
 pub fn looking_for_source(label: &str) -> String {
     format!("Looking for {label}")

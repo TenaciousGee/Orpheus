@@ -15,6 +15,7 @@ pub mod network {
     pub const SYNC: &str = "sync";
     pub const ADD: &str = "add";
     pub const REMOVE: &str = "remove";
+    pub const SIGN_IN: &str = "signin";
 }
 
 /// Controls on the Sound page (`dsp-set`).
@@ -143,6 +144,7 @@ mod tests {
         ("network", super::network::SYNC),
         ("network", super::network::ADD),
         ("network", super::network::REMOVE),
+        ("network", super::network::SIGN_IN),
         ("sound", super::sound::ENABLED),
         ("sound", super::sound::EQ),
         ("sound", super::sound::PREAMP),
