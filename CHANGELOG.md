@@ -4,6 +4,14 @@ All notable changes to Orpheus are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- The playing song's title and artist start in line with the waveform, and the format badges end
+  in line with it, rather than over the elapsed time and duration.
+- A title and artist too long for the space scroll slowly to the end and back, with a pause at each
+  end, instead of being cut off.
+
 ## [1.2.0] - 2026-12-27
 
 Full release notes: [docs/release-notes-1.2.0.md](docs/release-notes-1.2.0.md).
